@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.27](https://github.com/matt-riley/panda/compare/v0.1.26...v0.1.27) (2026-12-05)
+
+
+### Bug Fixes
+
+* **cli:** keep refusing symlinked listings in the Codemode model list ([3b59b63](https://github.com/matt-riley/panda/commit/3b59b6336c7d37de586e414010ab12065a9872b7))
+* **cli:** recover legacy side files independently ([f7cca4b](https://github.com/matt-riley/panda/commit/f7cca4b3bc24d66a959145ab64c5597aff8357cc))
+* **core:** keep the panda-v1 result event's string data ([a7d678f](https://github.com/matt-riley/panda/commit/a7d678f0444af8dfa865eccea89dbc8bb2259b69))
+
+
+### Performance Improvements
+
+* **cli:** fold resume-picker text once per listing ([95b382e](https://github.com/matt-riley/panda/commit/95b382e0cadadc6c51295e2829544bbd7f326ec4))
+* **cli:** re-wrap only the changed transcript tail while streaming ([37b287a](https://github.com/matt-riley/panda/commit/37b287ac05eaf29206c0740766365056e1ab8529))
+* **core:** size the context once per compaction check ([79c79aa](https://github.com/matt-riley/panda/commit/79c79aa29a020028c22a92924574c0414ed5a462))
+* **providers:** reuse one runtime and HTTP clients across requests ([d0f65e4](https://github.com/matt-riley/panda/commit/d0f65e47c162c3fe1de5381e8db51212e0616794))
+
 ## [0.1.26](https://github.com/matt-riley/panda/compare/v0.1.25...v0.1.26) (2026-11-24)
 
 
