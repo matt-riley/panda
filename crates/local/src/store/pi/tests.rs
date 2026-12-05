@@ -59,6 +59,52 @@ fn switching_branches_restores_only_their_own_edits_and_compaction() -> Result<(
 }
 
 #[test]
+fn pi_round_trip_preserves_the_responder_on_each_branch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut db = Disk::open(root, root, None)?;
+    let append = |db: &mut Disk, text: &str, provider: &str, model: &str| -> Result<i64> {
+        let mut s = db.load()?;
+        s.history.push(Message::User(format!("ask {text}")));
+        s.responders.insert(
+            s.history.len(),
+            panda_core::ModelId {
+                provider: provider.into(),
+                model: model.into(),
+            },
+        );
+        s.history.push(Message::Assistant {
+            text: text.into(),
+            calls: vec![],
+        });
+        db.save(&mut s)?;
+        Ok(db.tree()?.into_iter().find(|e| e.current).unwrap().id)
+    };
+    let common = append(&mut db, "common", "anthropic", "first")?;
+    append(&mut db, "left", "openai", "second")?;
+    db.navigate(common)?;
+    append(&mut db, "right", "google", "third")?;
+
+    let mut input = Vec::new();
+    db.export_pi(&mut input)?;
+    let mut copy = Disk::import_pi(root, root, input.as_slice())?;
+    assert!(copy.tree()?.iter().any(|e| e.current && e.text == "right"));
+    for (text, provider, model) in [("left", "openai", "second"), ("right", "google", "third")] {
+        let target = copy.tree()?.into_iter().find(|e| e.text == text).unwrap();
+        copy.navigate(target.id)?;
+        let s = copy.load()?;
+        assert_eq!(
+            s.responders
+                .iter()
+                .map(|(&index, id)| (index, id.provider.as_str(), id.model.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "anthropic", "first"), (3, provider, model)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn labels_from_existing_imports_are_migrated_by_session_and_original_target() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

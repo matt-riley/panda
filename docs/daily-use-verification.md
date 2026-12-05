@@ -14,7 +14,7 @@ Pi 1.5.2 recorded a new, non-sensitive session about search pagination. It read 
 
 Panda imported all 13 entries, continued the selected branch with the live provider and exported JSONL and HTML. All input records survived intact, including parent IDs, the bookmark, the checkpoint and its retained-entry reference. The continued answer used the verified offset of 50. Pi reopened the export offline on the new head, with the summary present and the abandoned answer absent. Offline Chrome opened on that same answer and offered two branches.
 
-Pi’s recorded system message remained archival when Panda assembled its own provider prompt. The exported header records the importing workspace. The imported call and result retained their matching ID. Panda preserved Pi’s original provider and model metadata, but the newly authored assistant reply exported as provider `panda`, model `unknown`. The [synthetic round-trip regression](../crates/cli/tests/oneshot.py) checks that distinction without shipping the live transcript.
+Pi’s recorded system message remained archival when Panda assembled its own provider prompt. The exported header records the importing workspace. The imported call and result retained their matching ID. Panda preserved Pi’s original provider and model metadata, but the newly authored assistant reply exported as provider `panda`, model `unknown`. That limitation was specific to the build tested here. The current [CLI regression](../crates/cli/tests/oneshot.py) checks that a new reply exports its actual provider and model, and the [branch round-trip regression](../crates/local/src/store/pi/tests.rs) checks that switching models on one branch does not change its sibling’s attribution.
 
 ## Finding and using a shared skill
 
