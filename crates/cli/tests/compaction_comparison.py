@@ -1,11 +1,6 @@
 """Paired synthetic checkpoints through Panda's real terminal, SQLite, Pi JSONL and HTTP clients."""
 import argparse
 import copy
-import fcntl
-import pty
-import select
-import struct
-import termios
 import json
 import os
 import signal
@@ -16,6 +11,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from harness import saved_session, spawn
 
 RULES = ("Never publish the audit logs.", "Always preserve the original timestamps.")
 ERROR = "E017: audit manifest mismatch"
@@ -215,10 +212,9 @@ class Case:
 
     def snapshot(self):
         with sqlite3.connect(self.state/"sessions.sqlite3") as db:
-            row = db.execute("SELECT data FROM sessions WHERE id=?",(self.sid,)).fetchone()
             n = db.execute("SELECT count(*) FROM sqlite_master WHERE name='recovery_transcripts'").fetchone()[0]
             count = db.execute("SELECT count(*) FROM recovery_transcripts WHERE session=?",(self.sid,)).fetchone()[0] if n else 0
-        return json.loads(row[0]),count
+        return saved_session(self.state,self.sid),count
 
     def cancel(self, after):
         server = self.server
@@ -318,48 +314,26 @@ def terminal_preview(case):
     server.stall=True
     server.arrived.clear()
     server.release.clear()
-    pid,fd=pty.fork()
-    if pid==0:
-        os.chdir(case.repo)
-        env=dict(case.env,TERM="xterm-256color")
-        os.execve(case.binary,[case.binary,"--continue"],env)
-    data=bytearray()
-    def wait(marker,timeout=8):
-        deadline=time.monotonic()+timeout
-        while marker not in data:
-            assert time.monotonic()<deadline,(marker,bytes(data[-1200:]))
-            if select.select([fd],[],[],0.1)[0]:
-                chunk=os.read(fd,65536)
-                data.extend(chunk)
-                if b"\x1b[6n" in chunk:
-                    os.write(fd,b"\x1b[1;1R")
-        del data[:data.index(marker)+len(marker)]
-    try:
-        fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",55,230,0,0))
-        wait(b"session")
-        os.write(fd,b":compact info\r")
-        wait(b"visibleTools")
-        assert not server.log
-        os.write(fd,b":compact preview\r")
-        deadline=time.monotonic()+6
-        while not server.arrived.is_set():
-            assert time.monotonic()<deadline,"preview never reached the judge"
-            if select.select([fd],[],[],0.05)[0]:
-                chunk=os.read(fd,65536)
-                if b"\x1b[6n" in chunk:
-                    os.write(fd,b"\x1b[1;1R")
-        os.write(fd,b"\x1b")
-        wait(b"cancelled")
-        os.write(fd,b":q\r")
-        wait(b"\x1b[?1049l")
-    finally:
-        server.release.set()
-        server.stall=False
-        os.close(fd)
-        if not os.waitpid(pid,os.WNOHANG)[0]:
-            try: os.kill(pid,signal.SIGTERM)
-            except ProcessLookupError: pass
-            os.waitpid(pid,0)
+    with spawn([case.binary,"--continue"],case.repo,dict(case.env,TERM="xterm-256color"),
+               stop=signal.SIGTERM,size=(55,230)) as term:
+        try:
+            term.expect(b"session")
+            term.send(b":compact info\r")
+            term.expect(b"visibleTools")
+            assert not server.log
+            term.send(b":compact preview\r")
+            deadline=time.monotonic()+6
+            while not server.arrived.is_set():
+                assert time.monotonic()<deadline,"preview never reached the judge"
+                term.read(0.05)
+            term.skip()
+            term.send(b"\x1b")
+            term.expect(b"cancelled")
+            term.send(b":q\r")
+            term.expect(b"\x1b[?1049l")
+        finally:
+            server.release.set()
+            server.stall=False
     assert previous==case.snapshot()
 
 

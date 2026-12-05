@@ -1,22 +1,19 @@
 """Exercise the released CLI entry point with a PTY and a loopback streaming provider."""
 import base64
-import fcntl
 import json
 import os
-import pty
 import re
-import select
 import subprocess
 import struct
 import sys
 import tempfile
-import termios
 import threading
-import time
 import zlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from harness import open_terminal
 
 binary = str(Path(sys.argv[1]).resolve())
 release_stream = threading.Event()
@@ -55,10 +52,7 @@ class Provider(BaseHTTPRequestHandler):
 
 @contextmanager
 def terminal(root, env, *args):
-    fd, slave = pty.openpty()
-    def resize(rows, cols):
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    resize(24, 80)
+    term, slave = open_terminal(size=(24, 80), timeout=10, cursor_reply=b"\x1b[12;1R")
     # Acquire the slave as the controlling terminal in a fresh process so Ctrl-C
     # exercises the kernel's signal path, including on macOS.
     launch = """
@@ -75,31 +69,16 @@ sys.exit(code)
     child = subprocess.Popen([sys.executable, "-c", launch, binary, "--scrollback", *args],
                              stdin=slave, stdout=slave, stderr=slave, cwd=root,
                              env=env, start_new_session=True)
-    output = bytearray()
-    cursor = 0
-    def expect(marker):
-        nonlocal cursor
-        end = time.monotonic() + 10
-        while marker not in output[cursor:]:
-            assert time.monotonic() < end, (marker, bytes(output[-1000:]))
-            if select.select([fd], [], [], 0.1)[0]:
-                chunk = os.read(fd, 65536)
-                assert chunk, (marker, bytes(output[-1000:]))
-                output.extend(chunk)
-                if b"\x1b[6n" in chunk:
-                    os.write(fd, b"\x1b[12;1R")
-        cursor = output.index(marker, cursor) + len(marker)
-
     try:
-        yield expect, lambda data: os.write(fd, data), resize, output
-        os.write(fd, b":q\r")
-        expect(b"terminal restored")
+        yield term.expect, term.send, term.resize, term.output
+        term.send(b":q\r")
+        term.expect(b"terminal restored")
         assert child.wait(timeout=5) == 0
-        primary = re.sub(rb"\x1b\[\?1049h.*?\x1b\[\?1049l", b"", output, flags=re.S)
+        primary = re.sub(rb"\x1b\[\?1049h.*?\x1b\[\?1049l", b"", term.output, flags=re.S)
         for sequence in (b"\x1b[?1049h", b"\x1b[?1049l", b"\x1b[2J", b"\x1b[3J"):
             assert sequence not in primary, sequence
     finally:
-        os.close(fd)
+        os.close(term.fd)
         os.close(slave)
         if child.poll() is None:
             child.kill()
