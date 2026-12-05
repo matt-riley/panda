@@ -5,13 +5,14 @@ import random
 import struct
 import zlib
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from harness import saved_session
 
 BIN = str(Path(sys.argv[1]).resolve())
 def fixture_png():
@@ -110,8 +111,7 @@ def exercise(root, port):
                          capture_output=True, text=True, timeout=20)
     assert run.returncode == 0, run.stderr
     assert calls == ["vision", "art", "vision"], (calls, run.stdout)
-    with sqlite3.connect(state / "sessions.sqlite3") as db:
-        saved = json.loads(db.execute("SELECT data FROM sessions").fetchone()[0])
+    saved = saved_session(state)
     attempts = [a for a in saved["attempts"] if a["purpose"] != "turn"]
     assert [(a["purpose"], a["cost"]) for a in attempts] == [("classify",0.00011),("generate_image",0.03),("classify",0.00011)], attempts
     assert len(list(repo.rglob("*.png"))) == 1
@@ -125,8 +125,7 @@ def exercise(root, port):
         out, err = proc.communicate('{"type":"cancel","id":2}\n',timeout=3)
         assert "cancelled" in out and proc.returncode == 0, (out, err)
         assert calls.count("art") == 2
-        with sqlite3.connect(state / "sessions.sqlite3") as db:
-            latest = json.loads(db.execute("SELECT data FROM sessions ORDER BY id DESC LIMIT 1").fetchone()[0])
+        latest = saved_session(state, 2)
         cancelled = [a for a in latest["attempts"] if a["purpose"] == "generate_image"]
         assert len(cancelled) == 1 and cancelled[0]["outcome"] == "failed", cancelled
     finally:
