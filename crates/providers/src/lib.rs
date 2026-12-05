@@ -295,9 +295,8 @@ impl<A: std::borrow::Borrow<Api>> Provider for ChatProvider<A> {
     ) -> Result<(String, Vec<Call>)> {
         let api = self.api.borrow();
         cancel.check()?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = pool::runtime()?;
+        let client = pool::plain()?;
         let request = async {
             let mut history = messages(system, h);
             if !self.images {
@@ -345,7 +344,7 @@ impl<A: std::borrow::Borrow<Api>> Provider for ChatProvider<A> {
             if !tools.is_empty() {
                 body["tools"] = tools.into();
             }
-            let request = reqwest::Client::new().post(&api.endpoint);
+            let request = client.post(&api.endpoint);
             let request = if api.key.is_empty() {
                 request
             } else {
@@ -367,7 +366,7 @@ impl<A: std::borrow::Borrow<Api>> Provider for ChatProvider<A> {
             }
             stream.finish_with_limit(limit)
         };
-        rt.block_on(async {
+        runtime.block_on(async {
             tokio::pin!(request);
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(40));
             loop {
@@ -504,6 +503,7 @@ mod tests {
 }
 mod auth;
 pub mod native;
+mod pool;
 pub mod wire;
 
 pub mod inference;

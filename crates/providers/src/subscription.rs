@@ -15,12 +15,15 @@ pub struct Subscription {
     pub model: String,
     pub state: PathBuf,
 }
-fn client() -> Result<Client> {
-    Ok(Client::builder()
+pub(crate) fn client_builder() -> reqwest::Result<Client> {
+    Client::builder()
         .user_agent("Panda/0.1")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
-        .build()?)
+        .build()
+}
+fn client() -> Result<Client> {
+    Ok(client_builder()?)
 }
 fn prompt(label: &str) -> Result<String> {
     eprint!("{label} ");
@@ -98,16 +101,13 @@ impl Provider for Subscription {
         effort: Option<&str>,
     ) -> Result<(String, Vec<Call>)> {
         cancel.check()?;
-        let client = client()?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(cancellable(cancel, async {
+        let client = crate::pool::subscription()?;
+        crate::pool::runtime()?.block_on(cancellable(cancel, async {
             ensure!(
                 self.provider == auth::CODEX,
                 "unknown subscription provider"
             );
-            let cred = auth::credential(&self.state, auth::CODEX, &client).await?;
+            let cred = auth::credential(&self.state, auth::CODEX, client).await?;
             let mut body = wire::responses_body(&self.model, system, h, tools);
             if let Some(e) = effort {
                 body["reasoning"] = serde_json::json!({"effort":e,"summary":"auto"});
