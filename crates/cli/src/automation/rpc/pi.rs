@@ -338,11 +338,11 @@ impl Stream {
                 );
                 self.calls.push_back(c);
             }
-            Event::Result(text) => {
-                if let Some(c) = self.calls.pop_front() {
+            Event::Result { id, text, is_error } => {
+                if let Some(c) = crate::ui::take_call(&mut self.calls, &id) {
                     println!(
                         "{}",
-                        json!({"type":"tool_execution_end","toolCallId":c.id,"toolName":c.name,"result":{"content":[{"type":"text","text":text}]},"isError":text.starts_with("tool error:")})
+                        json!({"type":"tool_execution_end","toolCallId":c.id,"toolName":c.name,"result":{"content":[{"type":"text","text":text}]},"isError":is_error})
                     );
                 }
                 if let Ok(s) = store.load() {
