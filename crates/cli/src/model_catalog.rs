@@ -41,6 +41,18 @@ pub struct Model {
     pub cost: Option<panda_core::TokenPrices>,
 }
 
+/// How a provider ID is served; see [`Catalog::resolve`].
+pub enum ProviderKind<'a> {
+    /// The virtual `router` provider over `virtualModels`.
+    Router,
+    /// A user-owned endpoint from models.json.
+    Custom(&'a Endpoint),
+    /// The built-in ChatGPT subscription.
+    Subscription(&'static crate::builtins::Builtin),
+    /// A built-in API-key provider.
+    Builtin(&'static crate::builtins::Builtin),
+}
+
 fn text_only() -> Vec<String> {
     vec!["text".into()]
 }
@@ -150,6 +162,22 @@ impl Catalog {
             }
         }
         Ok(result)
+    }
+
+    /// What kind of provider `id` names. Custom endpoints from models.json
+    /// shadow built-ins of the same ID; `router` can never be a custom ID.
+    pub fn resolve(&self, id: &str) -> Option<ProviderKind<'_>> {
+        use crate::builtins::Wire;
+        if id == "router" {
+            return Some(ProviderKind::Router);
+        }
+        if let Some(ep) = self.providers.get(id) {
+            return Some(ProviderKind::Custom(ep));
+        }
+        crate::builtins::builtin(id).map(|b| match b.wire {
+            Wire::Codex => ProviderKind::Subscription(b),
+            Wire::Chat(_) | Wire::Native => ProviderKind::Builtin(b),
+        })
     }
 
     pub fn ids(&self) -> Vec<&str> {
@@ -283,28 +311,30 @@ pub fn rpc_model(state: &Path, id: &panda_core::ModelId) -> Result<serde_json::V
     use serde_json::json;
     ensure!(valid_provider(&id.provider), "invalid model provider");
     let configured = Catalog::read(state)?;
-    if let Some(endpoint) = configured.providers.get(&id.provider) {
-        let m = endpoint.model(&id.model)?;
-        let mut value = json!({"id":m.id,"name":m.name.as_ref().unwrap_or(&m.id),"provider":id.provider,
-            "api":endpoint.api.as_deref().unwrap_or("openai-completions"),"baseUrl":endpoint.base_url,"reasoning":true,"input":m.input,"contextWindow":m.context_window,"maxTokens":m.max_tokens});
-        if let Some(cost) = &m.cost {
-            value["cost"] = json!(cost);
+    let builtin = match configured.resolve(&id.provider) {
+        Some(ProviderKind::Custom(endpoint)) => {
+            let m = endpoint.model(&id.model)?;
+            let mut value = json!({"id":m.id,"name":m.name.as_ref().unwrap_or(&m.id),"provider":id.provider,
+                "api":endpoint.api.as_deref().unwrap_or("openai-completions"),"baseUrl":endpoint.base_url,"reasoning":true,"input":m.input,"contextWindow":m.context_window,"maxTokens":m.max_tokens});
+            if let Some(cost) = &m.cost {
+                value["cost"] = json!(cost);
+            }
+            return Ok(value);
         }
-        return Ok(value);
-    }
-    if id.provider == "router" {
-        let route = configured
-            .routes
-            .get(&id.model)
-            .context("unknown virtual model")?;
-        return Ok(
-            json!({"id":id.model,"name":id.model,"provider":id.provider,"contextWindow":route.window(&configured),
-            "reasoning":!route.efforts.is_empty(),"input":if route.image.is_some(){vec!["text","image"]}else{vec!["text"]}}),
-        );
-    }
-    let Some((builtin, (api, url))) =
-        crate::builtins::builtin(&id.provider).and_then(|b| Some((b, b.rpc_wire()?)))
-    else {
+        Some(ProviderKind::Router) => {
+            let route = configured
+                .routes
+                .get(&id.model)
+                .context("unknown virtual model")?;
+            return Ok(
+                json!({"id":id.model,"name":id.model,"provider":id.provider,"contextWindow":route.window(&configured),
+                "reasoning":!route.efforts.is_empty(),"input":if route.image.is_some(){vec!["text","image"]}else{vec!["text"]}}),
+            );
+        }
+        Some(ProviderKind::Subscription(b) | ProviderKind::Builtin(b)) => Some(b),
+        None => None,
+    };
+    let Some((builtin, (api, url))) = builtin.and_then(|b| Some((b, b.rpc_wire()?))) else {
         return Ok(json!({"id":id.model,"name":id.model,"provider":id.provider}));
     };
     let mut value = json!({"id":id.model,"name":id.model,"provider":id.provider,"api":api,"baseUrl":url,
