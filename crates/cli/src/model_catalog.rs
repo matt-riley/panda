@@ -255,11 +255,15 @@ fn read_resource(path: &Path) -> Result<Option<Vec<u8>>> {
 
 type Reader = fn(&Path) -> Result<Option<Vec<u8>>>;
 
-fn read_legacy<T: serde::de::DeserializeOwned + Default>(read: Reader, path: &Path) -> Result<T> {
-    Ok(match read(path)? {
-        Some(bytes) => serde_json::from_slice(&bytes)?,
-        None => T::default(),
-    })
+/// An optional legacy side file. Each is metadata recovered on its own: if it is
+/// unreadable or malformed it counts as a cache miss, so it can never break the
+/// model rows or another field.
+fn read_legacy<T: serde::de::DeserializeOwned + Default>(read: Reader, path: &Path) -> T {
+    read(path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 impl Listing {
@@ -288,10 +292,10 @@ impl Listing {
             .is_some_and(|b| matches!(b.wire, crate::builtins::Wire::Codex));
         Ok(Self {
             models,
-            prices: read_legacy(read, &state.join(format!("catalog-{id}-prices.json")))?,
-            output_limits: read_legacy(read, &state.join(format!("catalog-{id}-output.json")))?,
+            prices: read_legacy(read, &state.join(format!("catalog-{id}-prices.json"))),
+            output_limits: read_legacy(read, &state.join(format!("catalog-{id}-output.json"))),
             efforts: if subscription {
-                read_legacy(read, &state.join("codex-efforts.json"))?
+                read_legacy(read, &state.join("codex-efforts.json"))
             } else {
                 BTreeMap::new()
             },
@@ -449,6 +453,28 @@ pub fn rpc_model(state: &Path, id: &panda_core::ModelId) -> Result<serde_json::V
 mod tests {
     use super::Listing;
     use std::fs;
+
+    #[test]
+    fn a_bad_legacy_side_file_leaves_the_model_rows_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = &temp.path().canonicalize().unwrap();
+        fs::write(dir.join("catalog-openai-codex.json"), r#"[["gpt",400000]]"#).unwrap();
+        fs::write(dir.join("codex-efforts.json"), "not json").unwrap();
+        for listing in [
+            Listing::read(dir, "openai-codex").unwrap(),
+            Listing::read_resource(dir, "openai-codex").unwrap(),
+        ] {
+            assert_eq!(listing.window("gpt"), Some(400000));
+            assert!(listing.efforts.is_empty());
+        }
+        fs::write(dir.join("catalog-openrouter.json"), r#"[["m",8]]"#).unwrap();
+        fs::write(dir.join("catalog-openrouter-prices.json"), "{").unwrap();
+        fs::write(dir.join("catalog-openrouter-output.json"), r#"{"m":4}"#).unwrap();
+        let listing = Listing::read(dir, "openrouter").unwrap();
+        assert_eq!(listing.window("m"), Some(8));
+        assert!(listing.prices.is_empty());
+        assert_eq!(listing.output_limit("m"), Some(4));
+    }
 
     #[test]
     fn script_facing_listing_refuses_a_symlinked_cache() {
