@@ -152,8 +152,14 @@ pub fn preview(
     let start = std::time::Instant::now();
     std::thread::scope(|scope| {
         let worker = scope.spawn(work);
+        // Only the spinner and clock change while the preview runs, so redraw at the
+        // main loop's 125 ms cadence and keep polling keys every 25 ms for Esc.
+        let mut last_frame: Option<std::time::Instant> = None;
         while !worker.is_finished() {
-            terminal.draw(|f| screen.draw_working(f, "", 0, None, start.elapsed()))?;
+            if last_frame.is_none_or(|t| t.elapsed() >= Duration::from_millis(125)) {
+                terminal.draw(|f| screen.draw_working(f, "", 0, None, start.elapsed()))?;
+                last_frame = Some(std::time::Instant::now());
+            }
             if event::poll(Duration::from_millis(25))?
                 && let event::Event::Key(k) = event::read()?
                 && k.code == event::KeyCode::Esc

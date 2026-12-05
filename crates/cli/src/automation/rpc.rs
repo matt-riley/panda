@@ -3,6 +3,7 @@ mod pi;
 mod shared;
 use super::{Host, ModelControls};
 use anyhow::{Context, Result, bail, ensure};
+use panda_coding::field;
 use panda_core::{
     sdk::{Delivery, Queue, SessionHost, SessionSdk},
     *,
@@ -35,13 +36,7 @@ fn reply(pi: bool, req: &Value, result: Result<Value>) {
     }
     println!("{out}");
 }
-fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
-    value[name]
-        .as_str()
-        .with_context(|| format!("expected string {name}"))
-}
 fn prompt_input(req: &Value, key: &str, root: Option<&std::path::Path>) -> Result<Message> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     let text = field(req, key)?;
     let base = match root {
         Some(root) => crate::attachments::prepare(root, text, None)?,
@@ -65,12 +60,7 @@ fn prompt_input(req: &Value, key: &str, root: Option<&std::path::Path>) -> Resul
             encoded_bytes <= 8_388_608usize.div_ceil(3) * 4,
             "images exceed 8 MiB"
         );
-        let decoded = STANDARD.decode(data)?;
-        ensure!(
-            panda_coding::image_mime_type(&decoded) == Some(mime),
-            "image content does not match MIME type"
-        );
-        urls.push(format!("data:{mime};base64,{data}"));
+        urls.push(crate::inference::image_url(mime, data)?);
     }
     Ok(if urls.is_empty() {
         Message::User(text)

@@ -185,8 +185,7 @@ impl Endpoint {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         {
-            std::env::var(config)
-                .or_else(|_| fs::read_to_string(state.join(format!("{id}.key"))))
+            crate::read_key(state, config, id)
                 .with_context(|| format!("set {config} or use :login {id}"))?
         } else {
             config.to_owned()

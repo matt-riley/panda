@@ -2,11 +2,7 @@ use anyhow::{Context, Result, bail};
 use panda_core::{Call, Message};
 use serde_json::{Value, json};
 
-pub(super) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
-    v[key]
-        .as_str()
-        .with_context(|| format!("expected string {key}"))
-}
+pub(super) use panda_coding::field as string;
 
 #[derive(Default)]
 struct Content {

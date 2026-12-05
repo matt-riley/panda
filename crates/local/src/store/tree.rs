@@ -87,29 +87,23 @@ pub(super) fn archive(conn: &Connection, id: i64, session: &Session) -> Result<i
     let path = stmt
         .query_map([id, tip], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut responder = conn.prepare_cached("INSERT INTO tree_models(node,responder) VALUES(?,?) ON CONFLICT(node) DO UPDATE SET responder=excluded.responder")?;
     for (&index, model) in &session.responders {
         if let Some(node) = path.get(index) {
-            conn.execute("INSERT INTO tree_models(node,responder) VALUES(?,?) ON CONFLICT(node) DO UPDATE SET responder=excluded.responder",params![node,serde_json::to_string(model)?])?;
+            responder.execute(params![node, serde_json::to_string(model)?])?;
         }
     }
+    // A node keeps the first preference recorded for it.
+    let mut preference = conn.prepare_cached("INSERT INTO tree_models(node,preference) VALUES(?,?) ON CONFLICT(node) DO UPDATE SET preference=coalesce(tree_models.preference,excluded.preference)")?;
     for (&through, selection) in &session.preferences {
         if let Some(node) = through.checked_sub(1).and_then(|idx| path.get(idx)) {
-            conn.execute(
-                "INSERT INTO tree_models(node,preference) VALUES(?,?) ON CONFLICT(node) DO NOTHING",
-                params![node, serde_json::to_string(selection)?],
-            )?;
-            conn.execute(
-                "UPDATE tree_models SET preference=coalesce(preference,?) WHERE node=?",
-                params![serde_json::to_string(selection)?, node],
-            )?;
+            preference.execute(params![node, serde_json::to_string(selection)?])?;
         }
     }
+    let mut usage_stmt = conn.prepare_cached("UPDATE tree_nodes SET usage=? WHERE id=?")?;
     for usage in &session.usage {
         if let Some(node) = usage.through.checked_sub(1).and_then(|i| path.get(i)) {
-            conn.execute(
-                "UPDATE tree_nodes SET usage=? WHERE id=?",
-                params![serde_json::to_string(usage)?, node],
-            )?;
+            usage_stmt.execute(params![serde_json::to_string(usage)?, node])?;
         }
     }
     if let Some(cp) = &session.checkpoint {

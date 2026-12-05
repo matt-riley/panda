@@ -47,7 +47,7 @@ fn capabilities(mode: Mode) -> Vec<ToolDefinition> {
     definitions
 }
 
-fn image_url(mime: &str, data: &str) -> Result<String> {
+pub(crate) fn image_url(mime: &str, data: &str) -> Result<String> {
     ensure!(
         data.len() <= (8_usize * 1024 * 1024).div_ceil(3) * 4,
         "image exceeds size limit"

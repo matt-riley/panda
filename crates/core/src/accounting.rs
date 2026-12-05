@@ -62,10 +62,8 @@ pub struct Attempt {
     pub timestamp: u64,
 }
 fn timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    use crate::native_compaction::{Clock, SystemClock};
+    SystemClock.now().as_secs()
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
