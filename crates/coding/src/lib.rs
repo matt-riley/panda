@@ -145,16 +145,10 @@ impl<W: Workspace, S: Skills> Toolset for Coding<W, S> {
                 };
                 Ok(serde_json::to_string(outcome)?.into())
             }
-            "view_context" => Ok(panda_core::native_compaction::context_info(
-                session,
-                &self.system()?,
-                &self.schemas_for(session),
-            )
-            .to_string()
-            .into()),
-            "self_compact" => Ok("Compaction requested at the next safe boundary."
-                .to_string()
-                .into()),
+            // The turn loop answers these from the outermost toolset and session.
+            "view_context" | "self_compact" => {
+                Err(anyhow::anyhow!("{} is answered by the turn loop", c.name))
+            }
             "skill_search" => self.skills.search(field(&c.args, "query")?).map(Into::into),
             "skill_load" => self.skills.load(field(&c.args, "path")?).map(Into::into),
             _ => self.workspace.invoke_stream(&c.name, &c.args, k, emit),

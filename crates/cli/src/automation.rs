@@ -333,26 +333,6 @@ impl Toolset for PromptedTools<'_> {
         cancel: &Cancel,
         emit: &mut Emit,
     ) -> Result<(panda_core::ToolOutput, panda_core::StoreWrites)> {
-        if call.name == "view_context" {
-            let schemas = self.schemas_for(session);
-            if let Some(schema) = schemas
-                .iter()
-                .find(|s| s["function"]["name"] == "view_context")
-            {
-                cancel.check()?;
-                panda_core::validate_tool_args(
-                    &schema["function"]["parameters"],
-                    &call.args,
-                    "view_context",
-                )?;
-                return Ok((
-                    panda_core::native_compaction::context_info(session, &self.system()?, &schemas)
-                        .to_string()
-                        .into(),
-                    Default::default(),
-                ));
-            }
-        }
         self.tools.run(session, call, cancel, emit)
     }
     fn system(&self) -> Result<String> {
