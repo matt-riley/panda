@@ -163,7 +163,7 @@ impl Models<'_> {
             if provider == "router" {
                 models.extend(self.catalog.routes.keys().cloned());
             } else {
-                let cached = crate::model_catalog::Listing::read(self.state, provider)?;
+                let cached = crate::model_catalog::Listing::read_resource(self.state, provider)?;
                 models.extend(cached.models.into_iter().map(|(model, _)| model));
             }
             if let Some(id) = &session.model
