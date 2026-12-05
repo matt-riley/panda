@@ -558,6 +558,8 @@ pub fn resume(
                 format!("#{}  {}", s.id, crate::ui::inline(title, 80))
             })
             .collect();
+        // Fold case once per listing, not once per keystroke.
+        let folded: Vec<Folded> = sessions.iter().map(Folded::new).collect();
         let selected = pick(
             "Resume session",
             &labels,
@@ -567,9 +569,10 @@ pub fn resume(
                 let query = query.trim().to_lowercase();
                 sessions
                     .iter()
+                    .zip(&folded)
                     .enumerate()
-                    .filter_map(|(index, s)| {
-                        session_preview(s, &query).map(|preview| Hit { index, preview })
+                    .filter_map(|(index, (s, folded))| {
+                        search_preview(s, folded, &query).map(|preview| Hit { index, preview })
                     })
                     .collect()
             },
@@ -616,15 +619,40 @@ pub fn resume(
     }
 }
 
+/// A session's name and message texts, lowercased for search.
+struct Folded {
+    name: String,
+    messages: Vec<String>,
+}
+impl Folded {
+    fn new(session: &SessionPreview) -> Self {
+        Self {
+            name: session.name.to_lowercase(),
+            messages: session
+                .messages
+                .iter()
+                .map(|(_, text)| text.to_lowercase())
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
 fn session_preview(session: &SessionPreview, query: &str) -> Option<String> {
+    search_preview(session, &Folded::new(session), query)
+}
+
+/// `query` must already be lowercase.
+fn search_preview(session: &SessionPreview, folded: &Folded, query: &str) -> Option<String> {
     let messages = &session.messages;
     let mut start = messages.len().saturating_sub(2);
     let mut offset = 0;
     if !query.is_empty() {
-        if let Some((index, pos)) = messages
+        if let Some((index, pos)) = folded
+            .messages
             .iter()
             .enumerate()
-            .find_map(|(i, (_, text))| text.to_lowercase().find(query).map(|pos| (i, pos)))
+            .find_map(|(i, text)| text.find(query).map(|pos| (i, pos)))
         {
             start = index;
             // A lowercase character can occupy a different number of UTF-8 bytes
@@ -646,7 +674,7 @@ fn session_preview(session: &SessionPreview, query: &str) -> Option<String> {
                 .take(18)
                 .last()
                 .map_or(head, |(byte, _)| byte);
-        } else if !session.name.to_lowercase().contains(query) && session.id.to_string() != query {
+        } else if !folded.name.contains(query) && session.id.to_string() != query {
             return None;
         }
     }
