@@ -1,6 +1,7 @@
 mod active;
 mod attachments;
 mod automation;
+mod builtins;
 mod copy;
 mod diagnostics;
 mod html;
@@ -51,14 +52,9 @@ fn editor_command(setting: &str, path: &Path) -> Result<std::process::Command> {
 }
 
 fn key_env(provider: &str) -> Result<&'static str> {
-    match provider {
-        "deepseek" => Ok("DEEPSEEK_API_KEY"),
-        "openrouter" => Ok("OPENROUTER_API_KEY"),
-        "anthropic" => Ok("ANTHROPIC_API_KEY"),
-        "openai-api" => Ok("OPENAI_API_KEY"),
-        "google" => Ok("GEMINI_API_KEY"),
-        _ => bail!("unknown API-key provider"),
-    }
+    builtins::builtin(provider)
+        .and_then(|b| b.key_env)
+        .context("unknown API-key provider")
 }
 fn provider_id(input: &str) -> Result<&str> {
     match input.to_ascii_lowercase().as_str() {
@@ -107,14 +103,6 @@ enum Picker {
     Select,
 }
 
-const PROVIDERS: [&str; 6] = [
-    "openai-codex",
-    "deepseek",
-    "openrouter",
-    "anthropic",
-    "openai-api",
-    "google",
-];
 fn configured(state: &Path, id: &str) -> Result<bool> {
     if model_catalog::logged_out(state, id)? {
         return Ok(false);
@@ -158,7 +146,7 @@ fn model_entries(state: &Path, id: &str, cached: bool) -> Result<Vec<(String, Op
     {
         return Ok(rows);
     }
-    let key = if matches!(id, "deepseek" | "anthropic" | "openai-api" | "google") {
+    let key = if builtins::builtin(id).is_some_and(|b| b.catalogue_needs_key) {
         Some(read_key(state, key_env(id)?, id).with_context(|| format!("use :login {id} first"))?)
     } else {
         None
@@ -247,12 +235,7 @@ fn pick_command(
         let labels = ids
             .iter()
             .map(|id| {
-                let label = match *id {
-                    "openai-codex" => "OpenAI Codex (ChatGPT subscription)",
-                    "deepseek" => "DeepSeek (API key)",
-                    "openrouter" => "OpenRouter (API key)",
-                    other => other,
-                };
+                let label = builtins::builtin(id).and_then(|b| b.label).unwrap_or(id);
                 Ok(format!(
                     "{label} · {}",
                     if configured(state, id)? {
@@ -295,7 +278,7 @@ fn pick_command(
         .map(|i| format!(":model {} {}", models[i].0, models[i].1)))
 }
 fn subscription(p: &str) -> bool {
-    p == "openai-codex"
+    builtins::builtin(p).is_some_and(|b| matches!(b.wire, builtins::Wire::Codex))
 }
 fn output_limit(state: &Path, provider: &str, model: &str) -> Result<Option<u64>> {
     let path = state.join("catalog-openrouter-output.json");
@@ -361,15 +344,18 @@ fn provider(state: &Path, p: &str, m: &str) -> Result<Box<dyn Provider + Send>> 
             images: true,
         }));
     }
-    let endpoint = match p {
-        "deepseek" => "https://api.deepseek.com/chat/completions",
-        _ => "https://openrouter.ai/api/v1/chat/completions",
+    let Some(builtins::Builtin {
+        wire: builtins::Wire::Chat(base),
+        ..
+    }) = builtins::builtin(p)
+    else {
+        bail!("unknown provider {p}");
     };
     Ok(Box::new(
         Api {
             key: key.trim().into(),
             model: m.into(),
-            endpoint: endpoint.into(),
+            endpoint: format!("{base}/chat/completions"),
         }
         .with_output_limit(output_limit(state, p, m)?),
     ))
@@ -444,7 +430,7 @@ fn configure_context(
             .window(&catalog)
     } else if let Some(ep) = catalog.providers.get(id) {
         Some(ep.model(model)?.context_window)
-    } else if PROVIDERS.contains(&id) && path.try_exists()? {
+    } else if builtins::builtin(id).is_some() && path.try_exists()? {
         let rows: Vec<(String, Option<u64>)> = serde_json::from_slice(&fs::read(path)?)?;
         rows.iter().find(|(m, _)| m == model).and_then(|r| r.1)
     } else {
