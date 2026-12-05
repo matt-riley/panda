@@ -51,12 +51,9 @@ pub fn prices(
     if let Some(ep) = catalog.providers.get(provider) {
         return Ok(ep.model(model)?.cost.clone());
     }
-    let cache = state.join("catalog-openrouter-prices.json");
-    if provider == "openrouter" && cache.try_exists()? {
-        let mut prices: BTreeMap<String, TokenPrices> = serde_json::from_slice(&fs::read(cache)?)?;
-        return Ok(prices.remove(model));
-    }
-    Ok(None)
+    Ok(crate::model_catalog::Listing::read(state, provider)?
+        .prices
+        .remove(model))
 }
 pub struct Router {
     pub id: ModelId,
