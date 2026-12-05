@@ -119,10 +119,11 @@ fn configured(state: &Path, id: &str) -> Result<bool> {
     if model_catalog::logged_out(state, id)? {
         return Ok(false);
     }
+    let catalog = Catalog::read(state)?;
     if id == "router" {
-        return Ok(!Catalog::read(state)?.routes.is_empty());
+        return Ok(!catalog.routes.is_empty());
     }
-    if let Some(ep) = Catalog::read(state)?.providers.get(id) {
+    if let Some(ep) = catalog.providers.get(id) {
         return Ok(ep.key(state, id).is_ok());
     }
     if subscription(id) {
@@ -134,15 +135,15 @@ fn configured(state: &Path, id: &str) -> Result<bool> {
     )
 }
 fn model_entries(state: &Path, id: &str, cached: bool) -> Result<Vec<(String, Option<u64>)>> {
+    let catalog = Catalog::read(state)?;
     if id == "router" {
-        let catalog = Catalog::read(state)?;
         return Ok(catalog
             .routes
             .iter()
             .map(|(name, r)| (name.clone(), r.window(&catalog)))
             .collect());
     }
-    if let Some(ep) = Catalog::read(state)?.providers.get(id) {
+    if let Some(ep) = catalog.providers.get(id) {
         return Ok(ep
             .models
             .iter()
@@ -158,35 +159,49 @@ fn model_entries(state: &Path, id: &str, cached: bool) -> Result<Vec<(String, Op
         return Ok(rows);
     }
     let key = if matches!(id, "deepseek" | "anthropic" | "openai-api" | "google") {
-        Some(
-            std::env::var(key_env(id)?)
-                .or_else(|_| fs::read_to_string(state.join(format!("{id}.key"))))
-                .with_context(|| format!("use :login {id} first"))?,
-        )
+        Some(read_key(state, key_env(id)?, id).with_context(|| format!("use :login {id} first"))?)
     } else {
         None
     };
     let catalogue = panda_providers::models::catalogue(id, state, key.as_deref().map(str::trim))?;
     if id == "openrouter" {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &catalogue.output_limits)?;
-        file.persist(state.join("catalog-openrouter-output.json"))?;
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &catalogue.prices)?;
-        file.persist(state.join("catalog-openrouter-prices.json"))?;
+        write_json_atomic(
+            state,
+            state.join("catalog-openrouter-output.json"),
+            &catalogue.output_limits,
+        )?;
+        write_json_atomic(
+            state,
+            state.join("catalog-openrouter-prices.json"),
+            &catalogue.prices,
+        )?;
     }
     if subscription(id) {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &catalogue.efforts)?;
-        file.persist(state.join("codex-efforts.json"))?;
+        write_json_atomic(state, state.join("codex-efforts.json"), &catalogue.efforts)?;
     }
     let rows = catalogue.models;
     if !rows.is_empty() {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &rows)?;
-        file.persist(path)?;
+        write_json_atomic(state, path, &rows)?;
     }
     Ok(rows)
+}
+/// Replace `dest` atomically with `bytes`, staging the write in `dir`.
+fn write_atomic(dir: &Path, dest: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.persist(dest)?;
+    Ok(())
+}
+fn write_json_atomic(
+    dir: &Path,
+    dest: impl AsRef<Path>,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    write_atomic(dir, dest, &serde_json::to_vec(value)?)
+}
+/// A built-in provider's key: the environment variable first, then the saved `{id}.key`.
+fn read_key(state: &Path, var: &str, id: &str) -> std::io::Result<String> {
+    std::env::var(var).or_else(|_| fs::read_to_string(state.join(format!("{id}.key"))))
 }
 fn effort_levels(
     state: &Path,
@@ -331,9 +346,7 @@ fn provider(state: &Path, p: &str, m: &str) -> Result<Box<dyn Provider + Send>> 
         }));
     }
     let var = key_env(p)?;
-    let key = std::env::var(var)
-        .or_else(|_| fs::read_to_string(state.join(format!("{p}.key"))))
-        .with_context(|| format!("set {var} or use :login {p}"))?;
+    let key = read_key(state, var, p).with_context(|| format!("set {var} or use :login {p}"))?;
     if let Some((family, base)) = panda_providers::native::builtin(p) {
         return Ok(Box::new(panda_providers::native::NativeApi {
             family,
@@ -365,9 +378,7 @@ fn login(state: &Path, p: &str, cancel: &Cancel, browser: Option<bool>) -> Resul
     if let Some(ep) = Catalog::read(state)?.providers.get(p) {
         let key = ep.key(state, p)?;
         if !key.is_empty() {
-            let mut file = tempfile::NamedTempFile::new_in(state)?;
-            file.write_all(key.as_bytes())?;
-            file.persist(state.join(format!("{p}.key")))?;
+            write_atomic(state, state.join(format!("{p}.key")), key.as_bytes())?;
         }
         return model_catalog::remove(&state.join(format!("{p}.logged-out")));
     }
@@ -386,9 +397,7 @@ fn login(state: &Path, p: &str, cancel: &Cancel, browser: Option<bool>) -> Resul
     let var = key_env(p)?;
     let key = std::env::var(var)
         .with_context(|| format!("export {var} before starting Panda, then retry :login"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(state)?;
-    temp.write_all(key.trim().as_bytes())?;
-    temp.persist(state.join(format!("{p}.key")))?;
+    write_atomic(state, state.join(format!("{p}.key")), key.trim().as_bytes())?;
     model_catalog::remove(&state.join(format!("{p}.logged-out")))?;
     println!("Saved {p} credential");
     Ok(())
@@ -1117,6 +1126,15 @@ fn run(
         }
         initial_model(&selected, &automation::Options::default())
     };
+    // Re-read the session after a switch: its model, its context settings, then the transcript.
+    let reload = |db: &mut Disk,
+                  screen: &mut Screen,
+                  settings: &settings::Settings|
+     -> Result<(String, String, Mode)> {
+        let (p, model) = restore_model(db)?;
+        configure_context(db, &state, &p, &model, settings)?;
+        Ok((p, model, show(db, screen)?))
+    };
     let mut db = disk.context("terminal mode requires a saved session")?;
     let mut mode = show(&db, &mut screen)?;
     screen.line(
@@ -1342,9 +1360,7 @@ fn run(
                     screen.clipboard = None;
                     screen.clear();
                     screen.footer.usage.clear();
-                    (p, model) = restore_model(&mut db)?;
-                    configure_context(&mut db, &state, &p, &model, &settings)?;
-                    mode = show(&db, &mut screen)?;
+                    (p, model, mode) = reload(&mut db, &mut screen, &settings)?;
                 }
                 ":tree" if interactive => {
                     let mut entries = db.tree_entries()?;
@@ -1415,9 +1431,7 @@ fn run(
                         };
                     };
                     screen.clear();
-                    (p, model) = restore_model(&mut db)?;
-                    configure_context(&mut db, &state, &p, &model, &settings)?;
-                    mode = show(&db, &mut screen)?;
+                    (p, model, mode) = reload(&mut db, &mut screen, &settings)?;
                     let text = match draft {
                         Some(Message::User(text)) => {
                             screen.recalled_images = Some(Vec::new());
@@ -1467,9 +1481,7 @@ fn run(
                 }
                 ":context" | ":compact" => {
                     let action = line[first.len()..].trim();
-                    if (first == ":compact" || first == ":context")
-                        && (action == "info" || (first == ":context" && action.is_empty()))
-                    {
+                    if action == "info" || (first == ":context" && action.is_empty()) {
                         let session = db.load()?;
                         let info = native_compaction::context_info(
                             &session,
@@ -1528,7 +1540,7 @@ fn run(
                             s.estimated_tokens(&tools.system()?, &tools.schemas_for(&s)),
                             s.token_budget(),
                             s.context_budget.map_or_else(|| "unset".into(), |n| n.to_string()),
-                            s.checkpoint.as_ref().map_or(0, |c| c.through)
+                            s.checkpoint_through()
                         ),
                     );
                     if let Some(pointer) = s.checkpoint.and_then(|c| c.recovery) {
@@ -1583,9 +1595,7 @@ fn run(
                         sdk::SessionHost::switch(&mut db, Some(id))?;
                         screen.clear();
                         screen.footer.usage.clear();
-                        (p, model) = restore_model(&mut db)?;
-                        configure_context(&mut db, &state, &p, &model, &settings)?;
-                        mode = show(&db, &mut screen)?
+                        (p, model, mode) = reload(&mut db, &mut screen, &settings)?
                     }
                 }
                 ":login" | ":model" if line == first => {
@@ -1822,9 +1832,7 @@ fn run(
                             },
                             selected_effort,
                         )?;
-                        let mut temp = tempfile::NamedTempFile::new_in(&state)?;
-                        serde_json::to_writer(&mut temp, &(id, m))?;
-                        temp.persist(&selected)?;
+                        write_json_atomic(&state, &selected, &(id, m))?;
                         (p, model) = (id.into(), m.into());
                         configure_context(&mut db, &state, &p, &model, &settings)?;
                     }

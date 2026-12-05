@@ -85,7 +85,7 @@ fn draft(
         anyhow::bail!("{native}");
     }
     let end = s.compact_through(request.limit, request.retain);
-    if end <= s.checkpoint.as_ref().map_or(0, |c| c.through) {
+    if end <= s.checkpoint_through() {
         return Ok(None);
     }
     let prompt = crate::summary_prompt(crate::COMPACTION_PROMPT, request.user);

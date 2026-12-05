@@ -20,9 +20,11 @@ static SHAPES: LazyLock<Regex> = LazyLock::new(|| {
 // shrink only its text if an unusually large verification batch crosses that limit.
 fn cap_strings(value: &mut Value, limit: usize) {
     match value {
-        Value::String(s) if s.chars().count() > limit => {
-            *s = s.chars().take(limit).collect();
-            s.push('…');
+        Value::String(s) => {
+            if let Some((end, _)) = s.char_indices().nth(limit) {
+                s.truncate(end);
+                s.push('…');
+            }
         }
         Value::Array(items) => items.iter_mut().for_each(|v| cap_strings(v, limit)),
         Value::Object(items) => items.values_mut().for_each(|v| cap_strings(v, limit)),

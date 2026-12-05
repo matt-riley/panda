@@ -312,17 +312,21 @@ impl Store for Disk {
     }
 }
 fn save_snapshot(conn: &Connection, id: i64, s: &mut Session) -> Result<()> {
-    let mut next = s.clone();
-    next.revision += 1;
+    // Serialise the next revision in place rather than cloning the whole history.
+    let current = s.revision;
+    s.revision += 1;
+    let data = serde_json::to_string(s);
+    s.revision = current;
+    let data = data?;
     let updated = conn.execute(
         "UPDATE sessions SET revision=?, data=?,
              modified_seq=(SELECT max(previous.modified_seq)+1 FROM sessions AS previous
                            WHERE previous.repo=sessions.repo)
          WHERE id=? AND revision=?",
-        params![next.revision, serde_json::to_string(&next)?, id, s.revision],
+        params![current + 1, data, id, current],
     )?;
     ensure!(updated == 1, "stale session revision");
-    s.revision = next.revision;
+    s.revision = current + 1;
     Ok(())
 }
 #[cfg(test)]

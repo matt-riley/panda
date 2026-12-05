@@ -298,9 +298,13 @@ impl Session {
         let window = self.model_window.filter(|&n| n > 0).unwrap_or(65536);
         window - (window / 4).min(16384)
     }
+    /// History index the latest checkpoint summarises up to, or 0 with no checkpoint.
+    pub fn checkpoint_through(&self) -> usize {
+        self.checkpoint.as_ref().map_or(0, |c| c.through)
+    }
     pub fn estimated_tokens(&self, system: &str, tools: &[Value]) -> u64 {
         let estimate = |bytes: usize| (bytes as u64).div_ceil(4);
-        let checkpoint = self.checkpoint.as_ref().map_or(0, |c| c.through);
+        let checkpoint = self.checkpoint_through();
         if let Some(u) = self.usage.last().filter(|u| {
             u.checkpoint_through == checkpoint
                 && u.through > checkpoint
@@ -336,7 +340,7 @@ impl Session {
         if tokens == 0 {
             return limit;
         }
-        let previous = self.checkpoint.as_ref().map_or(0, |c| c.through);
+        let previous = self.checkpoint_through();
         let target = tokens.saturating_mul(4);
         let mut bytes = 0u64;
         let mut boundary = limit;
@@ -394,7 +398,7 @@ fn provider_checkpoint(
     cancel: &Cancel,
     emit: &mut Emit,
 ) -> Result<Checkpoint> {
-    let start = s.checkpoint.as_ref().map_or(0, |c| c.through);
+    let start = s.checkpoint_through();
     anyhow::ensure!(end > start, "no eligible exchanges");
     let prior = s
         .checkpoint
@@ -425,21 +429,6 @@ fn provider_checkpoint(
         summary,
         files: Some(s.files_through(end)),
     })
-}
-pub fn summarize_branch(
-    p: &mut dyn Provider,
-    messages: &[Message],
-    cancel: &Cancel,
-) -> Result<String> {
-    summarize_branch_with_instructions(p, messages, "", cancel)
-}
-pub fn summarize_branch_with_instructions(
-    p: &mut dyn Provider,
-    messages: &[Message],
-    instructions: &str,
-    cancel: &Cancel,
-) -> Result<String> {
-    summarize_branch_accounted(p, messages, instructions, cancel, &mut Vec::new())
 }
 pub fn summarize_branch_accounted(
     p: &mut dyn Provider,
@@ -789,6 +778,29 @@ pub fn turn_message(
     })
 }
 
+/// Stamp the latest attempt and this round's usage reading with the current history end.
+/// `copy_cost` carries the attempt's priced cost onto the reading (a completed reply).
+fn record_reading(s: &mut Session, reading: Option<UsageRecord>, copy_cost: bool) {
+    let through = s.history.len();
+    if let Some(attempt) = s.attempts.last_mut() {
+        attempt.through = through;
+        if let Some(u) = &mut attempt.usage {
+            u.through = through;
+        }
+    }
+    if let Some(mut u) = reading {
+        if copy_cost {
+            u.cost = s
+                .attempts
+                .last()
+                .and_then(|a| a.usage.as_ref())
+                .and_then(|u| u.cost);
+        }
+        u.through = through;
+        u.checkpoint_through = s.checkpoint_through();
+        s.usage.push(u);
+    }
+}
 fn drive_turn(
     p: &mut dyn Provider,
     store: &mut dyn Store,
@@ -862,7 +874,7 @@ fn drive_turn(
         });
         let mut compacted = round == 0 && boundary_compacted;
         let schemas = tools.schemas_for(&s);
-        let previous = s.checkpoint.as_ref().map_or(0, |c| c.through);
+        let previous = s.checkpoint_through();
         if !s.disable_auto_compaction
             && !boundary_compacted
             && s.needs_compaction(&system, &schemas)
@@ -928,17 +940,7 @@ fn drive_turn(
                         retrying,
                     };
                     s.history.push(Message::Truncated(partial));
-                    if let Some(a) = s.attempts.last_mut() {
-                        a.through = s.history.len();
-                        if let Some(u) = &mut a.usage {
-                            u.through = a.through;
-                        }
-                    }
-                    if let Some(mut usage) = reading {
-                        usage.through = s.history.len();
-                        usage.checkpoint_through = s.checkpoint.as_ref().map_or(0, |cp| cp.through);
-                        s.usage.push(usage);
-                    }
+                    record_reading(&mut s, reading, false);
                     // All tool results from this attempt are already durable. A terminal
                     // cutoff leaves no outstanding tool operation to acknowledge.
                     s.active = retrying;
@@ -1002,22 +1004,7 @@ fn drive_turn(
             text,
             calls: calls.clone(),
         });
-        if let Some(attempt) = s.attempts.last_mut() {
-            attempt.through = s.history.len();
-            if let Some(reading) = &mut attempt.usage {
-                reading.through = attempt.through;
-            }
-        }
-        if let Some(mut u) = reading {
-            u.cost = s
-                .attempts
-                .last()
-                .and_then(|a| a.usage.as_ref())
-                .and_then(|u| u.cost);
-            u.through = s.history.len();
-            u.checkpoint_through = s.checkpoint.as_ref().map_or(0, |cp| cp.through);
-            s.usage.push(u);
-        }
+        record_reading(&mut s, reading, true);
         let idle = calls.is_empty();
         if !idle {
             store.save(&mut s)?;
@@ -1110,6 +1097,7 @@ fn drive_turn(
                         items: vec![],
                     });
                 }
+                let (details, images) = (output.details.clone(), output.images.clone());
                 s.history.push(Message::Result {
                     details: output.details,
                     id: call.id.clone(),
@@ -1120,20 +1108,14 @@ fn drive_turn(
                     images: output.images,
                 });
                 store.save(&mut s)?;
-                if let Some(Message::Result {
-                    details: Some(details),
-                    ..
-                }) = s.history.last()
-                {
+                if let Some(details) = details {
                     emit(Event::ResultDetails {
                         id: call.id,
-                        details: details.clone(),
+                        details,
                     });
                 }
-                if let Some(Message::Result { images, .. }) = s.history.last()
-                    && !images.is_empty()
-                {
-                    emit(Event::ResultImages(images.clone()));
+                if !images.is_empty() {
+                    emit(Event::ResultImages(images));
                 }
                 emit(Event::Result(output.text));
             }
