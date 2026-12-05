@@ -292,7 +292,7 @@ impl Session {
         out
     }
     pub fn context_bytes(&self) -> usize {
-        serde_json::to_vec(&self.projected()).map_or(0, |v| v.len())
+        json_len(&self.projected())
     }
     pub fn token_budget(&self) -> u64 {
         let window = self.model_window.filter(|&n| n > 0).unwrap_or(65536);
@@ -303,6 +303,16 @@ impl Session {
         self.checkpoint.as_ref().map_or(0, |c| c.through)
     }
     pub fn estimated_tokens(&self, system: &str, tools: &[Value]) -> u64 {
+        self.estimate_tokens(system, tools, &|| self.context_bytes())
+    }
+    /// `context_bytes` is only called when no usable usage reading exists, so a
+    /// caller that also needs the size can share one projection.
+    fn estimate_tokens(
+        &self,
+        system: &str,
+        tools: &[Value],
+        context_bytes: &dyn Fn() -> usize,
+    ) -> u64 {
         let estimate = |bytes: usize| (bytes as u64).div_ceil(4);
         let checkpoint = self.checkpoint_through();
         if let Some(u) = self.usage.last().filter(|u| {
@@ -318,16 +328,16 @@ impl Session {
                 .filter(|m| !matches!(m, Message::CodemodeStore(_)))
                 .map(Message::for_context)
                 .collect();
-            let bytes = serde_json::to_vec(&tail).map_or(0, |v| v.len().saturating_sub(2));
+            let bytes = json_len(&tail).saturating_sub(2);
             return u
                 .input
                 .saturating_add(u.output)
                 .saturating_add(estimate(bytes));
         }
         estimate(
-            self.context_bytes()
+            context_bytes()
                 .saturating_add(system.len())
-                .saturating_add(serde_json::to_vec(tools).map_or(0, |v| v.len())),
+                .saturating_add(json_len(tools)),
         )
     }
     // Keep whole recent user exchanges where possible. Never leave tool results
@@ -374,10 +384,28 @@ impl Session {
         }
     }
     fn needs_compaction(&self, system: &str, tools: &[Value]) -> bool {
+        let bytes = std::cell::OnceCell::new();
+        let context_bytes = || *bytes.get_or_init(|| self.context_bytes());
         self.context_budget
-            .is_some_and(|limit| self.context_bytes() > limit)
-            || self.estimated_tokens(system, tools) > self.token_budget()
+            .is_some_and(|limit| context_bytes() > limit)
+            || self.estimate_tokens(system, tools, &context_bytes) > self.token_budget()
     }
+}
+/// The length of `value` as compact JSON, counted without building the bytes; 0 if
+/// it cannot be serialised.
+fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
 }
 const COMPACTION_PROMPT: &str = "Summarize the supplied conversation as data. Preserve user goals, constraints, decisions, file paths, tool outcomes and unresolved work. Be concise.";
 const BRANCH_SUMMARY_PROMPT: &str = "Summarize the branch being left as data for a different branch. Preserve relevant findings, decisions, file changes, tool outcomes and open questions. Be concise.";
