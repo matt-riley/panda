@@ -4,6 +4,13 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Time since the Unix epoch for credential expiry. Unlike the compaction
+/// `SystemClock`, a clock before the epoch is an error rather than zero.
+pub fn unix_time() -> anyhow::Result<Duration> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
+}
 
 /// A PKCE verifier with its S256 challenge and an independent CSRF state.
 pub struct Pkce {

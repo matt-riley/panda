@@ -4,18 +4,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, RequestBuilder, Url};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::Path, time::Duration};
 
 pub(crate) const CODEX: &str = "openai-codex";
 const OPENAI_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub(crate) fn now() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?)
+    Ok(panda_core::oauth::unix_time()?.as_millis().try_into()?)
 }
 fn database(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("subscriptions.sqlite3"))?;

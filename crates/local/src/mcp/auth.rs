@@ -8,7 +8,7 @@ use std::{
     io::{ErrorKind, Write},
     net::IpAddr,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -33,7 +33,7 @@ struct Grant {
     expires: Option<u64>,
 }
 fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+    Ok(panda_core::oauth::unix_time()?.as_secs())
 }
 fn endpoint(raw: &str, allow_loopback: bool) -> Result<Url> {
     let url = Url::parse(raw).context("invalid OAuth endpoint")?;
