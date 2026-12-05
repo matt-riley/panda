@@ -185,139 +185,202 @@ pub fn shell_timeout(args: &Value) -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(seconds))
 }
 
+/// One native tool's complete declaration: schema, dispatch access, output kind and namespace.
+struct NativeTool {
+    name: &'static str,
+    description: &'static str,
+    properties: Value,
+    required: &'static [&'static str],
+    /// Extra top-level constraint on the parameters object.
+    one_of: Option<Value>,
+    access: Access,
+    output: OutputKind,
+    /// Composable through the `workspace` namespace.
+    workspace: bool,
+}
+impl NativeTool {
+    fn new(name: &'static str, description: &'static str, properties: Value) -> Self {
+        Self {
+            name,
+            description,
+            properties,
+            required: &[],
+            one_of: None,
+            access: Access::Read,
+            output: OutputKind::Text,
+            workspace: false,
+        }
+    }
+    fn required(mut self, required: &'static [&'static str]) -> Self {
+        self.required = required;
+        self
+    }
+    fn access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
+    }
+    fn output(mut self, output: OutputKind) -> Self {
+        self.output = output;
+        self
+    }
+    fn workspace(mut self) -> Self {
+        self.workspace = true;
+        self
+    }
+    fn one_of(mut self, one_of: Value) -> Self {
+        self.one_of = Some(one_of);
+        self
+    }
+    fn definition(self) -> ToolDefinition {
+        let mut parameters = json!({
+            "type": "object",
+            "properties": self.properties,
+            "required": self.required,
+            "additionalProperties": false,
+        });
+        if let Some(one_of) = self.one_of {
+            parameters["oneOf"] = one_of;
+        }
+        ToolDefinition {
+            schema: json!({"type": "function", "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": parameters,
+            }}),
+            access: self.access,
+            output: self.output,
+            namespace: self.workspace.then(|| "workspace".into()),
+        }
+    }
+}
+
 fn native_definitions() -> Vec<ToolDefinition> {
-    let specs: &[(&str, &str, &[&str], bool)] = &[
-        (
+    let string = json!({"type": "string"});
+    let page_offset = json!({"type": "integer", "minimum": 0});
+    let discovery_path = json!({"type": "string", "description": "Limit discovery to a workspace-relative directory or file. Defaults to the workspace root."});
+    let glob = json!({"type": "string", "description": "Match workspace-relative paths. Use *.rs at the root or **/*.rs at any depth."});
+    let line = json!({"type": "integer", "minimum": 1});
+    let edit_pair = json!({"old": {"type": "string", "minLength": 1}, "new": {"type": "string"}});
+    [
+        NativeTool::new(
             "self_compact",
             "Request a checkpoint after this turn. Optional note is model-authored reference material.",
-            &[],
-            false,
-        ),
-        (
+            json!({"note": {"type": "string", "maxLength": 4000}}),
+        )
+        .access(Access::Stateful),
+        NativeTool::new(
             "view_context",
             "Inspect context usage, cache state, compaction thresholds, prompt sections and visible tool declarations.",
-            &[],
-            false,
+            json!({}),
         ),
-        (
+        NativeTool::new(
             "instructions",
             "Read applicable AGENTS.md files for a workspace file, from outermost to nearest.",
-            &["path"],
-            false,
-        ),
-        (
+            json!({"path": string}),
+        )
+        .required(&["path"]),
+        NativeTool::new(
             "ls",
             "List immediate entries in a workspace directory, including dotfiles, in lexical order. Returns items with name and type. Pass next_offset as offset for the next page.",
-            &[],
-            false,
-        ),
-        (
+            json!({
+                "path": {"type": "string", "description": "Workspace-relative directory. Defaults to the workspace root."},
+                "offset": page_offset,
+            }),
+        )
+        .output(OutputKind::Json)
+        .workspace(),
+        NativeTool::new(
             "repo_map",
             "List workspace files in lexical order, respecting .gitignore. Use glob to filter paths and next_offset to fetch the next page.",
-            &[],
-            false,
-        ),
-        (
+            json!({"path": discovery_path, "glob": glob, "offset": page_offset}),
+        )
+        .output(OutputKind::Json)
+        .workspace(),
+        NativeTool::new(
             "search",
             "Find matching lines in workspace files, respecting .gitignore. The query is literal by default. Set regex to true for a Rust regular expression. Use glob to filter paths and next_offset to fetch the next page.",
-            &["query"],
-            false,
-        ),
-        (
+            json!({
+                "query": string,
+                "path": discovery_path,
+                "glob": glob,
+                "offset": page_offset,
+                "regex": {"type": "boolean"},
+                "ignoreCase": {"type": "boolean", "description": "Case-insensitive matching for literal or regex queries. Defaults to false."},
+                "context": {"type": "integer", "minimum": 0, "description": "Lines on each side of a hit. Positive values add before and after arrays of text in file order. Only hits count toward the offset. Defaults to 0."},
+            }),
+        )
+        .required(&["query"])
+        .output(OutputKind::Json)
+        .workspace(),
+        NativeTool::new(
             "read",
             "Read a workspace file as UTF-8 text or a PNG, JPEG, GIF or WebP image. Text accepts a one-based offset (first line) and limit (line count).",
-            &["path"],
-            false,
-        ),
-        (
+            json!({"path": string, "offset": line, "limit": line}),
+        )
+        .required(&["path"])
+        .output(OutputKind::File)
+        .workspace(),
+        NativeTool::new(
             "skill_search",
             "Find installed Markdown skills.",
-            &["query"],
-            false,
-        ),
-        (
+            json!({"query": string}),
+        )
+        .required(&["query"]),
+        NativeTool::new(
             "skill_load",
             "Read a discovered SKILL.md path.",
-            &["path"],
-            false,
-        ),
-        (
+            json!({"path": string}),
+        )
+        .required(&["path"]),
+        NativeTool::new(
             "write",
             "Write UTF-8 text to a workspace file.",
-            &["path", "text"],
-            true,
-        ),
-        (
+            json!({"path": string, "text": string}),
+        )
+        .required(&["path", "text"])
+        .access(Access::Mutate)
+        .workspace(),
+        NativeTool::new(
             "edit",
             "Apply exact replacements to one file and return one diff. Supply either old and new, or a nonempty edits array of {old, new} pairs. Each old must be nonempty, unique in the original file, and disjoint from every other target. The entire batch is applied or rejected together.",
-            &["path"],
-            true,
-        ),
-        (
+            json!({
+                "path": string,
+                "old": edit_pair["old"],
+                "new": edit_pair["new"],
+                "edits": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "properties": edit_pair, "required": ["old", "new"], "additionalProperties": false,
+                }},
+            }),
+        )
+        .required(&["path"])
+        .one_of(json!([
+            {"type": "object", "required": ["old", "new"], "properties": {"path": {}, "old": {}, "new": {}}, "additionalProperties": false},
+            {"type": "object", "required": ["edits"], "properties": {"path": {}, "edits": {}}, "additionalProperties": false},
+        ]))
+        .access(Access::Mutate)
+        .workspace(),
+        NativeTool::new(
             "shell_result",
             "Look up a completed shell tool call by id on this branch. Returns output, exitCode, elapsedMs when recorded, cancelled, truncated and fullOutputPath when available.",
-            &["id"],
-            false,
-        ),
-        (
+            json!({"id": string}),
+        )
+        .required(&["id"])
+        .output(OutputKind::Json)
+        .workspace(),
+        NativeTool::new(
             "shell",
             "Run a shell command in the workspace. Long output returns the tail and a full log path for line-range reads.",
-            &["command"],
-            true,
-        ),
-    ];
-    specs.iter()
-        .map(|(name, desc, fields, mutates)| {
-            let mut props = serde_json::Map::new();
-            for key in *fields {
-                props.insert(key.to_string(), json!({"type":"string"}));
-            }
-            if *name == "shell" {
-                props.insert("timeout".into(), json!({"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT,"default":DEFAULT_SHELL_TIMEOUT,"description":"Time limit in seconds."}));
-            }
-            if *name == "edit" {
-                let pair = json!({"old":{"type":"string","minLength":1},"new":{"type":"string"}});
-                props.insert("old".into(), pair["old"].clone());
-                props.insert("new".into(), pair["new"].clone());
-                props.insert("edits".into(), json!({"type":"array","minItems":1,"items":{
-                    "type":"object","properties":pair,"required":["old","new"],"additionalProperties":false
-                }}));
-            }
-            if *name=="self_compact" {props.insert("note".into(),json!({"type":"string","maxLength":4000}));}
-            if *name == "read" {
-                for field in ["offset", "limit"] {
-                    props.insert(field.into(), json!({"type":"integer","minimum":1}));
-                }
-            }
-            if *name == "ls" {
-                props.insert("path".into(), json!({"type":"string","description":"Workspace-relative directory. Defaults to the workspace root."}));
-            }
-            if matches!(*name, "ls" | "search" | "repo_map") {
-                props.insert("offset".into(), json!({"type":"integer","minimum":0}));
-            }
-            if matches!(*name, "search" | "repo_map") {
-                props.insert("path".into(), json!({"type":"string","description":"Limit discovery to a workspace-relative directory or file. Defaults to the workspace root."}));
-                props.insert("glob".into(), json!({"type":"string","description":"Match workspace-relative paths. Use *.rs at the root or **/*.rs at any depth."}));
-            }
-            if *name == "search" {
-                props.insert("regex".into(), json!({"type":"boolean"}));
-                props.insert("ignoreCase".into(), json!({"type":"boolean","description":"Case-insensitive matching for literal or regex queries. Defaults to false."}));
-                props.insert("context".into(), json!({"type":"integer","minimum":0,"description":"Lines on each side of a hit. Positive values add before and after arrays of text in file order. Only hits count toward the offset. Defaults to 0."}));
-            }
-            let mut schema = json!({"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object","properties":props,"required":fields,"additionalProperties":false}}});
-            if *name == "edit" {
-                schema["function"]["parameters"]["oneOf"] = json!([
-                    {"type":"object","required":["old","new"],"properties":{"path":{},"old":{},"new":{}},"additionalProperties":false},
-                    {"type":"object","required":["edits"],"properties":{"path":{},"edits":{}},"additionalProperties":false}
-                ]);
-            }
-            let output = match *name {
-                "read"=>OutputKind::File, "repo_map"|"ls"|"search"|"shell_result"=>OutputKind::Json, _=>OutputKind::Text
-            };
-            ToolDefinition{schema,access:if *name=="self_compact"{Access::Stateful}else if *mutates{Access::Mutate}else{Access::Read},output,
-                namespace:(matches!(output,OutputKind::File|OutputKind::Json) || matches!(*name,"write"|"edit")).then(||"workspace".into())}
-        })
-        .collect()
+            json!({
+                "command": string,
+                "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT, "default": DEFAULT_SHELL_TIMEOUT, "description": "Time limit in seconds."},
+            }),
+        )
+        .required(&["command"])
+        .access(Access::Mutate),
+    ]
+    .into_iter()
+    .map(NativeTool::definition)
+    .collect()
 }
 
 pub fn image_mime_type(bytes: &[u8]) -> Option<&'static str> {
