@@ -7,7 +7,7 @@ mod diagnostics;
 mod html;
 mod markdown;
 mod model_catalog;
-use model_catalog::{Catalog, ProviderKind, available_models, scope_effort};
+use model_catalog::{Catalog, Listing, ProviderKind, available_models, scope_effort};
 mod inference;
 mod picker;
 mod renderer;
@@ -118,32 +118,46 @@ fn configured(state: &Path, id: &str) -> Result<bool> {
     }
 }
 fn model_entries(state: &Path, id: &str, cached: bool) -> Result<Vec<(String, Option<u64>)>> {
+    Ok(model_listing(state, id, cached)?.models)
+}
+/// The provider's models; for built-ins also their cached prices, output
+/// limits and efforts, fetched afresh unless `cached` and already known.
+fn model_listing(state: &Path, id: &str, cached: bool) -> Result<Listing> {
     let catalog = Catalog::read(state)?;
     let kind = catalog.resolve(id);
-    match kind {
-        Some(ProviderKind::Router) => {
-            return Ok(catalog
-                .routes
-                .iter()
-                .map(|(name, r)| (name.clone(), r.window(&catalog)))
-                .collect());
+    let models = match kind {
+        Some(ProviderKind::Router) => catalog
+            .routes
+            .iter()
+            .map(|(name, r)| (name.clone(), r.window(&catalog)))
+            .collect(),
+        Some(ProviderKind::Custom(ep)) => ep
+            .models
+            .iter()
+            .map(|m| (m.id.clone(), Some(m.context_window)))
+            .collect(),
+        Some(ProviderKind::Subscription(_) | ProviderKind::Builtin(_)) | None => {
+            return builtin_listing(state, id, kind, cached);
         }
-        Some(ProviderKind::Custom(ep)) => {
-            return Ok(ep
-                .models
-                .iter()
-                .map(|m| (m.id.clone(), Some(m.context_window)))
-                .collect());
-        }
-        Some(ProviderKind::Subscription(_) | ProviderKind::Builtin(_)) | None => {}
-    }
-    let path = state.join(format!("catalog-{id}.json"));
+    };
+    Ok(Listing {
+        models,
+        ..Listing::default()
+    })
+}
+/// A built-in provider's listing from `catalog-{id}.json`, refreshed from the
+/// provider when not `cached` or nothing is cached yet.
+fn builtin_listing(
+    state: &Path,
+    id: &str,
+    kind: Option<ProviderKind>,
+    cached: bool,
+) -> Result<Listing> {
     if cached
-        && let Ok(data) = fs::read(&path)
-        && let Ok(rows) = serde_json::from_slice::<Vec<(String, Option<u64>)>>(&data)
-        && !rows.is_empty()
+        && let Ok(listing) = Listing::read(state, id)
+        && !listing.models.is_empty()
     {
-        return Ok(rows);
+        return Ok(listing);
     }
     let key = if let Some(ProviderKind::Builtin(b)) = kind
         && b.catalogue_needs_key
@@ -153,26 +167,16 @@ fn model_entries(state: &Path, id: &str, cached: bool) -> Result<Vec<(String, Op
         None
     };
     let catalogue = panda_providers::models::catalogue(id, state, key.as_deref().map(str::trim))?;
-    if id == "openrouter" {
-        write_json_atomic(
-            state,
-            state.join("catalog-openrouter-output.json"),
-            &catalogue.output_limits,
-        )?;
-        write_json_atomic(
-            state,
-            state.join("catalog-openrouter-prices.json"),
-            &catalogue.prices,
-        )?;
+    let listing = Listing {
+        models: catalogue.models,
+        prices: catalogue.prices,
+        output_limits: catalogue.output_limits,
+        efforts: catalogue.efforts,
+    };
+    if !listing.models.is_empty() {
+        listing.write(state, id)?;
     }
-    if let Some(ProviderKind::Subscription(_)) = kind {
-        write_json_atomic(state, state.join("codex-efforts.json"), &catalogue.efforts)?;
-    }
-    let rows = catalogue.models;
-    if !rows.is_empty() {
-        write_json_atomic(state, path, &rows)?;
-    }
-    Ok(rows)
+    Ok(listing)
 }
 /// Replace `dest` atomically with `bytes`, staging the write in `dir`.
 fn write_atomic(dir: &Path, dest: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
@@ -200,17 +204,16 @@ fn effort_levels(
 ) -> Result<Vec<String>> {
     let mut options = vec![String::from("default")];
     if subscription(provider) {
-        let path = state.join("codex-efforts.json");
-        let cached = || -> Option<Vec<String>> {
-            let rows: std::collections::BTreeMap<String, Vec<String>> =
-                serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-            rows.get(model).cloned()
-        };
-        let levels = if let Some(levels) = cached() {
+        let cached = Listing::read(state, provider)
+            .ok()
+            .and_then(|mut listing| listing.efforts.remove(model));
+        let levels = if let Some(levels) = cached {
             levels
         } else if update_cache {
-            model_entries(state, provider, false)?;
-            cached().unwrap_or_default()
+            model_listing(state, provider, false)?
+                .efforts
+                .remove(model)
+                .unwrap_or_default()
         } else {
             panda_providers::models::catalogue(provider, state, None)?
                 .efforts
@@ -282,12 +285,7 @@ fn subscription(p: &str) -> bool {
     builtins::builtin(p).is_some_and(|b| matches!(b.wire, builtins::Wire::Codex))
 }
 fn output_limit(state: &Path, provider: &str, model: &str) -> Result<Option<u64>> {
-    let path = state.join("catalog-openrouter-output.json");
-    if provider != "openrouter" || !path.try_exists()? {
-        return Ok(None);
-    }
-    let limits: std::collections::BTreeMap<String, u64> = serde_json::from_slice(&fs::read(path)?)?;
-    Ok(limits.get(model).copied().filter(|&n| n > 0))
+    Ok(Listing::read(state, provider)?.output_limit(model))
 }
 fn provider(state: &Path, p: &str, m: &str) -> Result<Box<dyn Provider + Send>> {
     ensure!(
@@ -427,7 +425,6 @@ fn configure_context(
     settings: &settings::Settings,
 ) -> Result<()> {
     let keep_recent_tokens = settings.retention(id, model);
-    let path = state.join(format!("catalog-{id}.json"));
     let catalog = Catalog::read(state)?;
     let window = match catalog.resolve(id) {
         Some(ProviderKind::Router) => catalog
@@ -436,11 +433,10 @@ fn configure_context(
             .context("unknown virtual model")?
             .window(&catalog),
         Some(ProviderKind::Custom(ep)) => Some(ep.model(model)?.context_window),
-        Some(ProviderKind::Subscription(_) | ProviderKind::Builtin(_)) if path.try_exists()? => {
-            let rows: Vec<(String, Option<u64>)> = serde_json::from_slice(&fs::read(path)?)?;
-            rows.iter().find(|(m, _)| m == model).and_then(|r| r.1)
+        Some(ProviderKind::Subscription(_) | ProviderKind::Builtin(_)) => {
+            Listing::read(state, id)?.window(model)
         }
-        _ => None,
+        None => None,
     };
     let mut s = db.load()?;
     if s.model_window != window

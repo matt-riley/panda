@@ -162,11 +162,9 @@ impl Models<'_> {
             let mut models = BTreeSet::new();
             if provider == "router" {
                 models.extend(self.catalog.routes.keys().cloned());
-            } else if let Some(text) = panda_local::resources::optional_text(
-                &self.state.join(format!("catalog-{provider}.json")),
-            )? {
-                let cached: Vec<(String, Option<u64>)> = serde_json::from_str(&text)?;
-                models.extend(cached.into_iter().map(|(model, _)| model));
+            } else {
+                let cached = crate::model_catalog::Listing::read(self.state, provider)?;
+                models.extend(cached.models.into_iter().map(|(model, _)| model));
             }
             if let Some(id) = &session.model
                 && id.provider == provider
