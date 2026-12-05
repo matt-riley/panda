@@ -1054,7 +1054,6 @@ fn drive_turn(
                 cancel.check()?;
                 let mut nested_reads = std::collections::BTreeSet::new();
                 let mut nested_writes = std::collections::BTreeSet::new();
-                let started = std::time::Instant::now();
                 let mut model_attempts = Vec::new();
                 let mut handle = |event| match event {
                     Event::ModelAttempt(a) => model_attempts.push(a),
@@ -1080,12 +1079,10 @@ fn drive_turn(
                     store.save(&mut s)?;
                 }
                 let is_error = result.is_err();
-                let (mut output, writes) = result.unwrap_or_else(|e| {
+                let (output, writes) = result.unwrap_or_else(|e| {
                     let mut output = ToolOutput::from(format!("tool error: {e}"));
-                    if let Ok(shell) = e.downcast::<sdk::ShellFailure>() {
-                        output.details = Some(ToolDetails::Shell {
-                            outcome: shell.outcome,
-                        });
+                    if let Ok(failure) = e.downcast::<sdk::ToolFailure>() {
+                        output.details = Some(failure.details);
                     }
                     (output, StoreWrites::default())
                 });
@@ -1105,14 +1102,6 @@ fn drive_turn(
                 }
                 if !writes.is_empty() {
                     s.history.push(Message::CodemodeStore(writes));
-                }
-                if call.name == "codemode" && output.details.is_none() {
-                    output.details = Some(ToolDetails::Codemode {
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        success: !is_error,
-                        images: vec![],
-                        items: vec![],
-                    });
                 }
                 let (details, images) = (output.details.clone(), output.images.clone());
                 s.history.push(Message::Result {

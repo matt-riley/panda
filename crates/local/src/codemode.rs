@@ -650,7 +650,20 @@ impl Toolset for Codemode<'_> {
         emit: &mut Emit,
     ) -> Result<(ToolOutput, StoreWrites)> {
         if call.name == "codemode" {
-            self.execute(session, call, cancel, emit)
+            // A failed script still reports its run time, so the transcript can show it.
+            let started = Instant::now();
+            self.execute(session, call, cancel, emit).map_err(|e| {
+                panda_core::sdk::ToolFailure {
+                    diagnostic: e.to_string(),
+                    details: panda_core::ToolDetails::Codemode {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        success: false,
+                        images: vec![],
+                        items: vec![],
+                    },
+                }
+                .into()
+            })
         } else {
             self.inner.run(session, call, cancel, emit)
         }
