@@ -84,17 +84,19 @@ impl ShellOutcome {
         format!("Ran `{command}`\n```\n{}\n```", self.output)
     }
 }
+/// A tool failure that still has structured details to record with its error text.
+/// The turn loop keeps `details` on the failed result instead of dropping them.
 #[derive(Debug)]
-pub struct ShellFailure {
-    pub outcome: ShellOutcome,
+pub struct ToolFailure {
+    pub details: ToolDetails,
     pub diagnostic: String,
 }
-impl std::fmt::Display for ShellFailure {
+impl std::fmt::Display for ToolFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.diagnostic)
     }
 }
-impl std::error::Error for ShellFailure {}
+impl std::error::Error for ToolFailure {}
 #[derive(Default)]
 pub struct UsageTotals {
     pub input: u64,
@@ -277,7 +279,10 @@ impl SessionSdk<'_> {
                     },
                 }
             }
-            Err(error) => error.downcast::<ShellFailure>()?.outcome,
+            Err(error) => match error.downcast::<ToolFailure>()?.details {
+                ToolDetails::Shell { outcome } => outcome,
+                _ => anyhow::bail!("shell failed without an outcome"),
+            },
         };
         session.history.push(Message::Bash {
             command: command.to_owned(),

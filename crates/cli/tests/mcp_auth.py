@@ -1,18 +1,14 @@
 """OAuth issuer and protected MCP resource for the CLI lifecycle test."""
 import base64
 import hashlib
-import fcntl
 import os
-import pty
-import select
-import struct
-import termios
-import time
 import json
 import selectors
 import subprocess
 from urllib import error, parse, request
 from threading import Event
+
+from harness import open_terminal
 
 
 class OAuthFixture:
@@ -65,30 +61,18 @@ class OAuthFixture:
 
 
 def terminal_login_prompt(binary, repo, env, base):
-    master, slave = pty.openpty()
+    term, slave = open_terminal(size=(32, 100))
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
         with subprocess.Popen([binary], cwd=repo, env=dict(env, TERM="xterm-256color"),
                               stdin=slave, stdout=slave, stderr=slave) as child:
             try:
-                pending = bytearray()
-                def expect(marker):
-                    deadline = time.monotonic() + 8
-                    while marker not in pending:
-                        assert time.monotonic() < deadline, "terminal did not display " + marker.decode()
-                        if select.select([master], [], [], 0.1)[0]:
-                            chunk = os.read(master, 65536)
-                            pending.extend(chunk)
-                            if b"\x1b[6n" in chunk:
-                                os.write(master, b"\x1b[1;1R")
-                    pending.clear()
-                expect(b"insert")
-                os.write(master, b":mcp login protected\r")
-                expect(("Open " + base + "/authorize?").encode())
+                term.expect(b"insert")
+                term.send(b":mcp login protected\r")
+                term.expect(("Open " + base + "/authorize?").encode())
             finally:
                 child.kill()
     finally:
-        os.close(master)
+        os.close(term.fd)
         os.close(slave)
 
 

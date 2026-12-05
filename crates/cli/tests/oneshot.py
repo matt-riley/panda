@@ -1,4 +1,5 @@
 """Capture the CLI's serialized provider requests over loopback."""
+import functools
 import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+
+import harness
 
 requests = []
 next_calls = []
@@ -77,9 +80,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Provider
         assert result.returncode == 0, (result.stdout, result.stderr)
         return result.stdout.splitlines()
 
-    def saved_session(sid):
-        with sqlite3.connect(state / "sessions.sqlite3") as db:
-            return json.loads(db.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
+    saved_session = functools.partial(harness.saved_session, state)
 
     def done(output):
         events = [json.loads(line) for line in output if line.startswith("{")]

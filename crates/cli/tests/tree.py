@@ -1,82 +1,42 @@
 """Drive the normal editor in two processes with an offline provider."""
 import base64
-import fcntl
 import json
 import os
-import pty
-import select
-import signal
 import sqlite3
-import struct
 import subprocess
 import uuid
 import sys
 import tempfile
-import termios
-import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from harness import saved_session, saved_sessions, spawn
 
 
 @contextmanager
 def panda(repo, state, released=None, slow=False, startup=None, args=None, one_shot=False, before_editor=None, color=False):
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(repo)
-        os.environ.update(TERM="xterm-256color", PANDA_HOME=str(state), PANDA_TREE_FIXTURE="1")
-        if color:
-            os.environ.pop("NO_COLOR", None)
-        if args is not None:
-            os.environ["PANDA_TREE_ARGS"] = json.dumps(args)
-            os.environ["PANDA_TEST_REQUEST_LOG"] = str(state / "requests.jsonl")
-        if slow:
-            os.environ["PANDA_SLOW_SUMMARY"] = "1"
-        if released:
-            os.execv(released, [released, "--continue"])
-        os.execv(sys.argv[1], [sys.argv[1], "--exact", "tree_tests::fixture", "--nocapture"])
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 90, 0, 0))
-    pending = bytearray()
-
-    def expect(text):
-        marker = text.encode()
-        deadline = time.monotonic() + 8
-        while marker not in pending:
-            assert time.monotonic() < deadline, (text, bytes(pending[-1200:]))
-            if select.select([fd], [], [], 0.1)[0]:
-                chunk = os.read(fd, 65536)
-                assert chunk, (text, pending)
-                pending.extend(chunk)
-                if b"\x1b[6n" in chunk:
-                    os.write(fd, b"\x1b[1;1R")
-        del pending[:pending.index(marker) + len(marker)]
-
-    try:
+    env = dict(os.environ, TERM="xterm-256color", PANDA_HOME=str(state), PANDA_TREE_FIXTURE="1")
+    if color:
+        env.pop("NO_COLOR", None)
+    if args is not None:
+        env["PANDA_TREE_ARGS"] = json.dumps(args)
+        env["PANDA_TEST_REQUEST_LOG"] = str(state / "requests.jsonl")
+    if slow:
+        env["PANDA_SLOW_SUMMARY"] = "1"
+    argv = [released, "--continue"] if released else [sys.argv[1], "--exact", "tree_tests::fixture", "--nocapture"]
+    with spawn(argv, repo, env, size=(28, 90)) as term:
         if one_shot:
-            yield lambda s: os.write(fd, s.encode()), expect
-            expect("test result: ok.")
+            yield term.send, term.expect
+            term.expect("test result: ok.")
             return
         if before_editor:
-            before_editor(lambda s: os.write(fd, s.encode()), expect)
+            before_editor(term.send, term.expect)
         if startup:
-            expect(startup)
-        expect("deepseek-flash")
-        yield lambda s: os.write(fd, s.encode()), expect
-        os.write(fd, b":q\r")
-        expect("\x1b[?1049l")
-    finally:
-        os.close(fd)
-        try:
-            os.kill(pid, signal.SIGHUP)
-        except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
-
-
-def saved_session(state):
-    with sqlite3.connect(state / "sessions.sqlite3") as db:
-        rows = db.execute("select id,data from sessions").fetchall()
-    assert len(rows) == 1 and rows[0][0] == 1
-    return json.loads(rows[0][1])
+            term.expect(startup)
+        term.expect("deepseek-flash")
+        yield term.send, term.expect
+        term.send(":q\r")
+        term.expect("\x1b[?1049l")
 
 
 def active_history(state):
@@ -123,8 +83,7 @@ def test_manage_picker(repo, state):
         send("Survivor\r")
         expect("first history")
         expect("deepseek-flash")
-    with sqlite3.connect(state / "sessions.sqlite3") as db:
-        rows = {i: json.loads(raw) for i,raw in db.execute("select id,data from sessions")}
+    rows = saved_sessions(state)
     assert 2 not in rows and rows[1]["name"] == "Survivor"
     assert rows[1]["history"][0] == {"User":"first history"} and request_log(state) == original
 
@@ -450,14 +409,10 @@ with tempfile.TemporaryDirectory() as tmp:
     requests = [r["history"] for r in request_log(initial_state)]
     assert requests == [history[:1], history[:3]]
 
-    def saved_sessions():
-        with sqlite3.connect(initial_state / "sessions.sqlite3") as db:
-            return {sid: json.loads(data) for sid, data in db.execute("SELECT id,data FROM sessions")}
-
     def logged_requests():
         return [r["history"] for r in request_log(initial_state)]
 
-    parent = saved_sessions()[1]
+    parent = saved_sessions(initial_state)[1]
     with panda(repo, initial_state, args=["--continue"]) as (send, expect):
         send(":tree\r")
         expect("Session tree")
@@ -466,7 +421,7 @@ with tempfile.TemporaryDirectory() as tmp:
         send("\x06")
         expect("session 2 (Code)")
         expect("Follow up")
-        before_submit = saved_sessions()
+        before_submit = saved_sessions(initial_state)
         assert before_submit[1] == parent
         assert before_submit[2]["parent"] == 1 and before_submit[2]["history"] == history[:2]
         assert logged_requests() == requests
@@ -484,7 +439,7 @@ with tempfile.TemporaryDirectory() as tmp:
         expect("session 2 (Code)")
         expect("you> Follow up differently")
         expect("deepseek-flash")
-    both = saved_sessions()
+    both = saved_sessions(initial_state)
     assert logged_requests() == requests + [revised]
     assert both[1] == parent
     assert both[2]["history"] == revised + [{"Assistant": {"text": "Revised answer", "calls": []}}]

@@ -1,6 +1,6 @@
 //! User-owned OpenAI-compatible providers from the state directory's models.json.
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -39,6 +39,18 @@ pub struct Model {
     #[serde(default = "text_only")]
     pub input: Vec<String>,
     pub cost: Option<panda_core::TokenPrices>,
+}
+
+/// How a provider ID is served; see [`Catalog::resolve`].
+pub enum ProviderKind<'a> {
+    /// The virtual `router` provider over `virtualModels`.
+    Router,
+    /// A user-owned endpoint from models.json.
+    Custom(&'a Endpoint),
+    /// The built-in ChatGPT subscription.
+    Subscription(&'static crate::builtins::Builtin),
+    /// A built-in API-key provider.
+    Builtin(&'static crate::builtins::Builtin),
 }
 
 fn text_only() -> Vec<String> {
@@ -142,7 +154,7 @@ impl Catalog {
                     ep.model(&target.model)?;
                 } else {
                     ensure!(
-                        crate::PROVIDERS.contains(&target.provider.as_str()),
+                        crate::builtins::builtin(&target.provider).is_some(),
                         "unknown backing provider {}",
                         target.provider
                     );
@@ -152,18 +164,32 @@ impl Catalog {
         Ok(result)
     }
 
+    /// What kind of provider `id` names. Custom endpoints from models.json
+    /// shadow built-ins of the same ID; `router` can never be a custom ID.
+    pub fn resolve(&self, id: &str) -> Option<ProviderKind<'_>> {
+        use crate::builtins::Wire;
+        if id == "router" {
+            return Some(ProviderKind::Router);
+        }
+        if let Some(ep) = self.providers.get(id) {
+            return Some(ProviderKind::Custom(ep));
+        }
+        crate::builtins::builtin(id).map(|b| match b.wire {
+            Wire::Codex => ProviderKind::Subscription(b),
+            Wire::Chat(_) | Wire::Native => ProviderKind::Builtin(b),
+        })
+    }
+
     pub fn ids(&self) -> Vec<&str> {
-        crate::PROVIDERS
-            .iter()
-            .copied()
-            .chain(
-                self.providers
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|id| !crate::PROVIDERS.contains(id)),
-            )
-            .chain((!self.routes.is_empty()).then_some("router"))
-            .collect()
+        let mut ids: Vec<&str> = crate::builtins::ids().collect();
+        ids.extend(
+            self.providers
+                .keys()
+                .map(String::as_str)
+                .filter(|id| crate::builtins::builtin(id).is_none()),
+        );
+        ids.extend((!self.routes.is_empty()).then_some("router"));
+        ids
     }
 }
 
@@ -185,14 +211,106 @@ impl Endpoint {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         {
-            std::env::var(config)
-                .or_else(|_| fs::read_to_string(state.join(format!("{id}.key"))))
+            crate::read_key(state, config, id)
                 .with_context(|| format!("set {config} or use :login {id}"))?
         } else {
             config.to_owned()
         };
         ensure!(!key.trim().is_empty(), "empty credential for {id}");
         Ok(key.trim().into())
+    }
+}
+
+/// A built-in provider's cached model listing, stored as `catalog-{id}.json`.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Listing {
+    /// Model IDs with their context windows.
+    pub models: Vec<(String, Option<u64>)>,
+    #[serde(default)]
+    pub prices: BTreeMap<String, panda_core::TokenPrices>,
+    #[serde(default)]
+    pub output_limits: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub efforts: BTreeMap<String, Vec<String>>,
+}
+
+/// Earlier releases stored only the model rows in `catalog-{id}.json`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredListing {
+    Legacy(Vec<(String, Option<u64>)>),
+    Current(Listing),
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => Ok(Some(result?)),
+    }
+}
+/// As a resource: no symlink anywhere in the path, a regular file, at most 1 MiB.
+fn read_resource(path: &Path) -> Result<Option<Vec<u8>>> {
+    Ok(panda_local::resources::optional_text(path)?.map(String::into_bytes))
+}
+
+type Reader = fn(&Path) -> Result<Option<Vec<u8>>>;
+
+fn read_legacy<T: serde::de::DeserializeOwned + Default>(read: Reader, path: &Path) -> Result<T> {
+    Ok(match read(path)? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => T::default(),
+    })
+}
+
+impl Listing {
+    /// The cached listing for `id`, empty when none is cached.
+    pub fn read(state: &Path, id: &str) -> Result<Self> {
+        Self::read_with(state, id, read_optional)
+    }
+    /// For the Codemode model list, which reads on behalf of scripts: refuse symlinks
+    /// and oversized files as other script-facing resources do.
+    pub fn read_resource(state: &Path, id: &str) -> Result<Self> {
+        Self::read_with(state, id, read_resource)
+    }
+    fn read_with(state: &Path, id: &str, read: Reader) -> Result<Self> {
+        if !valid_provider(id) {
+            return Ok(Self::default());
+        }
+        let models = match read(&state.join(format!("catalog-{id}.json")))? {
+            Some(bytes) => match serde_json::from_slice(&bytes)? {
+                StoredListing::Current(listing) => return Ok(listing),
+                StoredListing::Legacy(models) => models,
+            },
+            None => Vec::new(),
+        };
+        // Earlier releases kept the rest in side files beside the model rows.
+        let subscription = crate::builtins::builtin(id)
+            .is_some_and(|b| matches!(b.wire, crate::builtins::Wire::Codex));
+        Ok(Self {
+            models,
+            prices: read_legacy(read, &state.join(format!("catalog-{id}-prices.json")))?,
+            output_limits: read_legacy(read, &state.join(format!("catalog-{id}-output.json")))?,
+            efforts: if subscription {
+                read_legacy(read, &state.join("codex-efforts.json"))?
+            } else {
+                BTreeMap::new()
+            },
+        })
+    }
+
+    pub fn write(&self, state: &Path, id: &str) -> Result<()> {
+        crate::write_json_atomic(state, state.join(format!("catalog-{id}.json")), self)
+    }
+
+    pub fn window(&self, model: &str) -> Option<u64> {
+        self.models
+            .iter()
+            .find(|(m, _)| m == model)
+            .and_then(|(_, n)| *n)
+    }
+
+    pub fn output_limit(&self, model: &str) -> Option<u64> {
+        self.output_limits.get(model).copied().filter(|&n| n > 0)
     }
 }
 
@@ -286,57 +404,140 @@ pub fn rpc_model(state: &Path, id: &panda_core::ModelId) -> Result<serde_json::V
     use serde_json::json;
     ensure!(valid_provider(&id.provider), "invalid model provider");
     let configured = Catalog::read(state)?;
-    if let Some(endpoint) = configured.providers.get(&id.provider) {
-        let m = endpoint.model(&id.model)?;
-        let mut value = json!({"id":m.id,"name":m.name.as_ref().unwrap_or(&m.id),"provider":id.provider,
-            "api":endpoint.api.as_deref().unwrap_or("openai-completions"),"baseUrl":endpoint.base_url,"reasoning":true,"input":m.input,"contextWindow":m.context_window,"maxTokens":m.max_tokens});
-        if let Some(cost) = &m.cost {
-            value["cost"] = json!(cost);
+    let builtin = match configured.resolve(&id.provider) {
+        Some(ProviderKind::Custom(endpoint)) => {
+            let m = endpoint.model(&id.model)?;
+            let mut value = json!({"id":m.id,"name":m.name.as_ref().unwrap_or(&m.id),"provider":id.provider,
+                "api":endpoint.api.as_deref().unwrap_or("openai-completions"),"baseUrl":endpoint.base_url,"reasoning":true,"input":m.input,"contextWindow":m.context_window,"maxTokens":m.max_tokens});
+            if let Some(cost) = &m.cost {
+                value["cost"] = json!(cost);
+            }
+            return Ok(value);
         }
-        return Ok(value);
-    }
-    if id.provider == "router" {
-        let route = configured
-            .routes
-            .get(&id.model)
-            .context("unknown virtual model")?;
-        return Ok(
-            json!({"id":id.model,"name":id.model,"provider":id.provider,"contextWindow":route.window(&configured),
-            "reasoning":!route.efforts.is_empty(),"input":if route.image.is_some(){vec!["text","image"]}else{vec!["text"]}}),
-        );
-    }
-    let (api, url) = match id.provider.as_str() {
-        "deepseek" => ("openai-completions", "https://api.deepseek.com"),
-        "openrouter" => ("openai-completions", "https://openrouter.ai/api/v1"),
-        "openai-codex" => ("openai-codex-responses", "https://chatgpt.com/backend-api"),
-        name if panda_providers::native::builtin(name).is_some() => {
-            let (family, url) = panda_providers::native::builtin(name).unwrap();
-            (family.name(), url)
+        Some(ProviderKind::Router) => {
+            let route = configured
+                .routes
+                .get(&id.model)
+                .context("unknown virtual model")?;
+            return Ok(
+                json!({"id":id.model,"name":id.model,"provider":id.provider,"contextWindow":route.window(&configured),
+                "reasoning":!route.efforts.is_empty(),"input":if route.image.is_some(){vec!["text","image"]}else{vec!["text"]}}),
+            );
         }
-        _ => return Ok(json!({"id":id.model,"name":id.model,"provider":id.provider})),
+        Some(ProviderKind::Subscription(b) | ProviderKind::Builtin(b)) => Some(b),
+        None => None,
+    };
+    let Some((builtin, (api, url))) = builtin.and_then(|b| Some((b, b.rpc_wire()?))) else {
+        return Ok(json!({"id":id.model,"name":id.model,"provider":id.provider}));
     };
     let mut value = json!({"id":id.model,"name":id.model,"provider":id.provider,"api":api,"baseUrl":url,
-        "reasoning":true,"input":if id.provider=="deepseek"{vec!["text"]}else{vec!["text","image"]}});
-    let path = state.join(format!("catalog-{}.json", id.provider));
-    if path.try_exists()? {
-        let rows: Vec<(String, Option<u64>)> = serde_json::from_slice(&fs::read(path)?)?;
-        if let Some(n) = rows
-            .into_iter()
-            .find(|(m, _)| m == &id.model)
-            .and_then(|(_, n)| n)
-        {
-            value["contextWindow"] = json!(n);
-        }
+        "reasoning":true,"input":if builtin.images{vec!["text","image"]}else{vec!["text"]}});
+    let listing = Listing::read(state, &id.provider)?;
+    if let Some(n) = listing.window(&id.model) {
+        value["contextWindow"] = json!(n);
     }
-    if let Some(n) = crate::output_limit(state, &id.provider, &id.model)? {
+    if let Some(n) = listing.output_limit(&id.model) {
         value["maxTokens"] = json!(n);
     }
-    if id.provider == "openrouter" && state.join("catalog-openrouter-prices.json").try_exists()? {
-        let prices: BTreeMap<String, panda_core::TokenPrices> =
-            serde_json::from_slice(&fs::read(state.join("catalog-openrouter-prices.json"))?)?;
-        if let Some(cost) = prices.get(&id.model) {
-            value["cost"] = json!(cost);
-        }
+    if let Some(cost) = listing.prices.get(&id.model) {
+        value["cost"] = json!(cost);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Listing;
+    use std::fs;
+
+    #[test]
+    fn script_facing_listing_refuses_a_symlinked_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        // Canonical, so the only symlink in the path is the cache file itself.
+        let dir = &temp.path().canonicalize().unwrap();
+        fs::write(dir.join("elsewhere.json"), r#"[["m",1]]"#).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("elsewhere.json"),
+            dir.join("catalog-openrouter.json"),
+        )
+        .unwrap();
+        assert!(Listing::read_resource(dir, "openrouter").is_err());
+        assert_eq!(Listing::read(dir, "openrouter").unwrap().models.len(), 1);
+    }
+
+    #[test]
+    fn listing_reads_the_legacy_layout() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        fs::write(
+            dir.join("catalog-openrouter.json"),
+            r#"[["a/one",8192],["a/two",null]]"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("catalog-openrouter-output.json"),
+            r#"{"a/one":128,"a/two":0}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("catalog-openrouter-prices.json"),
+            r#"{"a/one":{"input":1.0,"output":2.0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("codex-efforts.json"),
+            r#"{"gpt-x":["low","high"]}"#,
+        )
+        .unwrap();
+
+        let listing = Listing::read(dir, "openrouter").unwrap();
+        assert_eq!(listing.models.len(), 2);
+        assert_eq!(listing.window("a/one"), Some(8192));
+        assert_eq!(listing.window("a/two"), None);
+        assert_eq!(listing.output_limit("a/one"), Some(128));
+        assert_eq!(listing.output_limit("a/two"), None);
+        assert_eq!(listing.prices["a/one"].output, 2.0);
+        assert!(
+            listing.efforts.is_empty(),
+            "efforts belong to the subscription"
+        );
+
+        // The subscription's efforts lived in codex-efforts.json, even without a model list.
+        let codex = Listing::read(dir, "openai-codex").unwrap();
+        assert!(codex.models.is_empty());
+        assert_eq!(codex.efforts["gpt-x"], ["low", "high"]);
+
+        // Side files alone still apply when no model list was cached.
+        fs::remove_file(dir.join("catalog-openrouter.json")).unwrap();
+        assert_eq!(
+            Listing::read(dir, "openrouter")
+                .unwrap()
+                .output_limit("a/one"),
+            Some(128)
+        );
+    }
+
+    #[test]
+    fn listing_record_replaces_side_files() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path();
+        fs::write(
+            dir.join("catalog-openrouter-output.json"),
+            r#"{"a/one":128}"#,
+        )
+        .unwrap();
+        let mut listing = Listing {
+            models: vec![("a/one".into(), Some(4096))],
+            ..Listing::default()
+        };
+        listing.output_limits.insert("a/one".into(), 64);
+        listing.efforts.insert("a/one".into(), vec!["high".into()]);
+        listing.write(dir, "openrouter").unwrap();
+
+        let read = Listing::read(dir, "openrouter").unwrap();
+        assert_eq!(read.window("a/one"), Some(4096));
+        assert_eq!(read.output_limit("a/one"), Some(64));
+        assert_eq!(read.efforts["a/one"], ["high"]);
+        assert!(Listing::read(dir, "../x").unwrap().models.is_empty());
+    }
 }

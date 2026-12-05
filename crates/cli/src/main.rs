@@ -1,12 +1,13 @@
 mod active;
 mod attachments;
 mod automation;
+mod builtins;
 mod copy;
 mod diagnostics;
 mod html;
 mod markdown;
 mod model_catalog;
-use model_catalog::{Catalog, available_models, scope_effort};
+use model_catalog::{Catalog, Listing, ProviderKind, available_models, scope_effort};
 mod inference;
 mod picker;
 mod renderer;
@@ -51,14 +52,9 @@ fn editor_command(setting: &str, path: &Path) -> Result<std::process::Command> {
 }
 
 fn key_env(provider: &str) -> Result<&'static str> {
-    match provider {
-        "deepseek" => Ok("DEEPSEEK_API_KEY"),
-        "openrouter" => Ok("OPENROUTER_API_KEY"),
-        "anthropic" => Ok("ANTHROPIC_API_KEY"),
-        "openai-api" => Ok("OPENAI_API_KEY"),
-        "google" => Ok("GEMINI_API_KEY"),
-        _ => bail!("unknown API-key provider"),
-    }
+    builtins::builtin(provider)
+        .and_then(|b| b.key_env)
+        .context("unknown API-key provider")
 }
 fn provider_id(input: &str) -> Result<&str> {
     match input.to_ascii_lowercase().as_str() {
@@ -107,86 +103,98 @@ enum Picker {
     Select,
 }
 
-const PROVIDERS: [&str; 6] = [
-    "openai-codex",
-    "deepseek",
-    "openrouter",
-    "anthropic",
-    "openai-api",
-    "google",
-];
 fn configured(state: &Path, id: &str) -> Result<bool> {
     if model_catalog::logged_out(state, id)? {
         return Ok(false);
     }
-    if id == "router" {
-        return Ok(!Catalog::read(state)?.routes.is_empty());
+    let catalog = Catalog::read(state)?;
+    match catalog.resolve(id) {
+        Some(ProviderKind::Router) => Ok(!catalog.routes.is_empty()),
+        Some(ProviderKind::Custom(ep)) => Ok(ep.key(state, id).is_ok()),
+        Some(ProviderKind::Subscription(_)) => panda_providers::models::codex_configured(state),
+        Some(ProviderKind::Builtin(_)) | None => Ok(std::env::var(key_env(id)?)
+            .is_ok_and(|k| !k.trim().is_empty())
+            || state.join(format!("{id}.key")).try_exists()?),
     }
-    if let Some(ep) = Catalog::read(state)?.providers.get(id) {
-        return Ok(ep.key(state, id).is_ok());
-    }
-    if subscription(id) {
-        return panda_providers::models::codex_configured(state);
-    }
-    Ok(
-        std::env::var(key_env(id)?).is_ok_and(|k| !k.trim().is_empty())
-            || state.join(format!("{id}.key")).try_exists()?,
-    )
 }
 fn model_entries(state: &Path, id: &str, cached: bool) -> Result<Vec<(String, Option<u64>)>> {
-    if id == "router" {
-        let catalog = Catalog::read(state)?;
-        return Ok(catalog
+    Ok(model_listing(state, id, cached)?.models)
+}
+/// The provider's models; for built-ins also their cached prices, output
+/// limits and efforts, fetched afresh unless `cached` and already known.
+fn model_listing(state: &Path, id: &str, cached: bool) -> Result<Listing> {
+    let catalog = Catalog::read(state)?;
+    let kind = catalog.resolve(id);
+    let models = match kind {
+        Some(ProviderKind::Router) => catalog
             .routes
             .iter()
             .map(|(name, r)| (name.clone(), r.window(&catalog)))
-            .collect());
-    }
-    if let Some(ep) = Catalog::read(state)?.providers.get(id) {
-        return Ok(ep
+            .collect(),
+        Some(ProviderKind::Custom(ep)) => ep
             .models
             .iter()
             .map(|m| (m.id.clone(), Some(m.context_window)))
-            .collect());
-    }
-    let path = state.join(format!("catalog-{id}.json"));
+            .collect(),
+        Some(ProviderKind::Subscription(_) | ProviderKind::Builtin(_)) | None => {
+            return builtin_listing(state, id, kind, cached);
+        }
+    };
+    Ok(Listing {
+        models,
+        ..Listing::default()
+    })
+}
+/// A built-in provider's listing from `catalog-{id}.json`, refreshed from the
+/// provider when not `cached` or nothing is cached yet.
+fn builtin_listing(
+    state: &Path,
+    id: &str,
+    kind: Option<ProviderKind>,
+    cached: bool,
+) -> Result<Listing> {
     if cached
-        && let Ok(data) = fs::read(&path)
-        && let Ok(rows) = serde_json::from_slice::<Vec<(String, Option<u64>)>>(&data)
-        && !rows.is_empty()
+        && let Ok(listing) = Listing::read(state, id)
+        && !listing.models.is_empty()
     {
-        return Ok(rows);
+        return Ok(listing);
     }
-    let key = if matches!(id, "deepseek" | "anthropic" | "openai-api" | "google") {
-        Some(
-            std::env::var(key_env(id)?)
-                .or_else(|_| fs::read_to_string(state.join(format!("{id}.key"))))
-                .with_context(|| format!("use :login {id} first"))?,
-        )
+    let key = if let Some(ProviderKind::Builtin(b)) = kind
+        && b.catalogue_needs_key
+    {
+        Some(read_key(state, key_env(id)?, id).with_context(|| format!("use :login {id} first"))?)
     } else {
         None
     };
     let catalogue = panda_providers::models::catalogue(id, state, key.as_deref().map(str::trim))?;
-    if id == "openrouter" {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &catalogue.output_limits)?;
-        file.persist(state.join("catalog-openrouter-output.json"))?;
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &catalogue.prices)?;
-        file.persist(state.join("catalog-openrouter-prices.json"))?;
+    let listing = Listing {
+        models: catalogue.models,
+        prices: catalogue.prices,
+        output_limits: catalogue.output_limits,
+        efforts: catalogue.efforts,
+    };
+    if !listing.models.is_empty() {
+        listing.write(state, id)?;
     }
-    if subscription(id) {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &catalogue.efforts)?;
-        file.persist(state.join("codex-efforts.json"))?;
-    }
-    let rows = catalogue.models;
-    if !rows.is_empty() {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut file, &rows)?;
-        file.persist(path)?;
-    }
-    Ok(rows)
+    Ok(listing)
+}
+/// Replace `dest` atomically with `bytes`, staging the write in `dir`.
+fn write_atomic(dir: &Path, dest: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.persist(dest)?;
+    Ok(())
+}
+fn write_json_atomic(
+    dir: &Path,
+    dest: impl AsRef<Path>,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    write_atomic(dir, dest, &serde_json::to_vec(value)?)
+}
+/// A built-in provider's key: the environment variable first, then the saved `{id}.key`.
+fn read_key(state: &Path, var: &str, id: &str) -> std::io::Result<String> {
+    std::env::var(var).or_else(|_| fs::read_to_string(state.join(format!("{id}.key"))))
 }
 fn effort_levels(
     state: &Path,
@@ -196,17 +204,16 @@ fn effort_levels(
 ) -> Result<Vec<String>> {
     let mut options = vec![String::from("default")];
     if subscription(provider) {
-        let path = state.join("codex-efforts.json");
-        let cached = || -> Option<Vec<String>> {
-            let rows: std::collections::BTreeMap<String, Vec<String>> =
-                serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-            rows.get(model).cloned()
-        };
-        let levels = if let Some(levels) = cached() {
+        let cached = Listing::read(state, provider)
+            .ok()
+            .and_then(|mut listing| listing.efforts.remove(model));
+        let levels = if let Some(levels) = cached {
             levels
         } else if update_cache {
-            model_entries(state, provider, false)?;
-            cached().unwrap_or_default()
+            model_listing(state, provider, false)?
+                .efforts
+                .remove(model)
+                .unwrap_or_default()
         } else {
             panda_providers::models::catalogue(provider, state, None)?
                 .efforts
@@ -232,12 +239,7 @@ fn pick_command(
         let labels = ids
             .iter()
             .map(|id| {
-                let label = match *id {
-                    "openai-codex" => "OpenAI Codex (ChatGPT subscription)",
-                    "deepseek" => "DeepSeek (API key)",
-                    "openrouter" => "OpenRouter (API key)",
-                    other => other,
-                };
+                let label = builtins::builtin(id).and_then(|b| b.label).unwrap_or(id);
                 Ok(format!(
                     "{label} · {}",
                     if configured(state, id)? {
@@ -280,115 +282,113 @@ fn pick_command(
         .map(|i| format!(":model {} {}", models[i].0, models[i].1)))
 }
 fn subscription(p: &str) -> bool {
-    p == "openai-codex"
+    builtins::builtin(p).is_some_and(|b| matches!(b.wire, builtins::Wire::Codex))
 }
 fn output_limit(state: &Path, provider: &str, model: &str) -> Result<Option<u64>> {
-    let path = state.join("catalog-openrouter-output.json");
-    if provider != "openrouter" || !path.try_exists()? {
-        return Ok(None);
-    }
-    let limits: std::collections::BTreeMap<String, u64> = serde_json::from_slice(&fs::read(path)?)?;
-    Ok(limits.get(model).copied().filter(|&n| n > 0))
+    Ok(Listing::read(state, provider)?.output_limit(model))
 }
 fn provider(state: &Path, p: &str, m: &str) -> Result<Box<dyn Provider + Send>> {
     ensure!(
         !model_catalog::logged_out(state, p)?,
         "{p} is logged out; use :login {p}"
     );
-    if let Some(ep) = Catalog::read(state)?.providers.get(p) {
-        let model = ep.model(m)?;
-        if let Some(api) = ep.api.as_deref().filter(|api| *api != "openai-completions") {
-            return Ok(Box::new(panda_providers::native::NativeApi {
-                family: panda_providers::native::Family::parse(api)?,
-                transport: ep.transport,
-                provider: p.into(),
-                api: Api {
-                    model: m.into(),
-                    endpoint: ep.base_url.clone(),
+    let catalog = Catalog::read(state)?;
+    let builtin = match catalog.resolve(p) {
+        Some(ProviderKind::Custom(ep)) => {
+            let model = ep.model(m)?;
+            if let Some(api) = ep.api.as_deref().filter(|api| *api != "openai-completions") {
+                return Ok(Box::new(panda_providers::native::NativeApi {
+                    family: panda_providers::native::Family::parse(api)?,
+                    transport: ep.transport,
+                    provider: p.into(),
+                    api: Api {
+                        model: m.into(),
+                        endpoint: ep.base_url.clone(),
+                        key: ep.key(state, p)?,
+                    },
+                    max_tokens: model.max_tokens,
+                    images: model.input.iter().any(|s| s == "image"),
+                }));
+            }
+            return Ok(Box::new(
+                Api {
                     key: ep.key(state, p)?,
-                },
-                max_tokens: model.max_tokens,
-                images: model.input.iter().any(|s| s == "image"),
+                    model: m.into(),
+                    endpoint: ep.url(),
+                }
+                .configured(
+                    Some(model.max_tokens),
+                    model.input.iter().any(|i| i == "image"),
+                ),
+            ));
+        }
+        Some(ProviderKind::Subscription(_)) => {
+            return Ok(Box::new(Subscription {
+                provider: p.into(),
+                model: m.into(),
+                state: state.into(),
             }));
         }
-        return Ok(Box::new(
+        Some(ProviderKind::Builtin(b)) => b,
+        Some(ProviderKind::Router) | None => bail!("unknown API-key provider"),
+    };
+    let var = builtin.key_env.context("unknown API-key provider")?;
+    let key = read_key(state, var, p).with_context(|| format!("set {var} or use :login {p}"))?;
+    match builtin.wire {
+        builtins::Wire::Native => {
+            let (family, base) = panda_providers::native::builtin(p)
+                .with_context(|| format!("unknown provider {p}"))?;
+            Ok(Box::new(panda_providers::native::NativeApi {
+                family,
+                transport: Default::default(),
+                provider: p.into(),
+                api: Api {
+                    key: key.trim().into(),
+                    model: m.into(),
+                    endpoint: base.into(),
+                },
+                max_tokens: 4096,
+                images: true,
+            }))
+        }
+        builtins::Wire::Chat(base) => Ok(Box::new(
             Api {
-                key: ep.key(state, p)?,
-                model: m.into(),
-                endpoint: ep.url(),
-            }
-            .configured(
-                Some(model.max_tokens),
-                model.input.iter().any(|i| i == "image"),
-            ),
-        ));
-    }
-    if subscription(p) {
-        return Ok(Box::new(Subscription {
-            provider: p.into(),
-            model: m.into(),
-            state: state.into(),
-        }));
-    }
-    let var = key_env(p)?;
-    let key = std::env::var(var)
-        .or_else(|_| fs::read_to_string(state.join(format!("{p}.key"))))
-        .with_context(|| format!("set {var} or use :login {p}"))?;
-    if let Some((family, base)) = panda_providers::native::builtin(p) {
-        return Ok(Box::new(panda_providers::native::NativeApi {
-            family,
-            transport: Default::default(),
-            provider: p.into(),
-            api: Api {
                 key: key.trim().into(),
                 model: m.into(),
-                endpoint: base.into(),
-            },
-            max_tokens: 4096,
-            images: true,
-        }));
+                endpoint: format!("{base}/chat/completions"),
+            }
+            .with_output_limit(output_limit(state, p, m)?),
+        )),
+        builtins::Wire::Codex => bail!("unknown provider {p}"),
     }
-    let endpoint = match p {
-        "deepseek" => "https://api.deepseek.com/chat/completions",
-        _ => "https://openrouter.ai/api/v1/chat/completions",
-    };
-    Ok(Box::new(
-        Api {
-            key: key.trim().into(),
-            model: m.into(),
-            endpoint: endpoint.into(),
-        }
-        .with_output_limit(output_limit(state, p, m)?),
-    ))
 }
 fn login(state: &Path, p: &str, cancel: &Cancel, browser: Option<bool>) -> Result<()> {
-    if let Some(ep) = Catalog::read(state)?.providers.get(p) {
-        let key = ep.key(state, p)?;
-        if !key.is_empty() {
-            let mut file = tempfile::NamedTempFile::new_in(state)?;
-            file.write_all(key.as_bytes())?;
-            file.persist(state.join(format!("{p}.key")))?;
+    match Catalog::read(state)?.resolve(p) {
+        Some(ProviderKind::Custom(ep)) => {
+            let key = ep.key(state, p)?;
+            if !key.is_empty() {
+                write_atomic(state, state.join(format!("{p}.key")), key.as_bytes())?;
+            }
+            return model_catalog::remove(&state.join(format!("{p}.logged-out")));
         }
-        return model_catalog::remove(&state.join(format!("{p}.logged-out")));
-    }
-    if subscription(p) {
-        let account = Subscription {
-            provider: p.into(),
-            model: String::new(),
-            state: state.into(),
-        };
-        match browser {
-            Some(method) => account.login_with_method(cancel, method),
-            None => account.login_with_cancel(cancel),
-        }?;
-        return model_catalog::remove(&state.join(format!("{p}.logged-out")));
+        Some(ProviderKind::Subscription(_)) => {
+            let account = Subscription {
+                provider: p.into(),
+                model: String::new(),
+                state: state.into(),
+            };
+            match browser {
+                Some(method) => account.login_with_method(cancel, method),
+                None => account.login_with_cancel(cancel),
+            }?;
+            return model_catalog::remove(&state.join(format!("{p}.logged-out")));
+        }
+        Some(ProviderKind::Builtin(_) | ProviderKind::Router) | None => {}
     }
     let var = key_env(p)?;
     let key = std::env::var(var)
         .with_context(|| format!("export {var} before starting Panda, then retry :login"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(state)?;
-    temp.write_all(key.trim().as_bytes())?;
-    temp.persist(state.join(format!("{p}.key")))?;
+    write_atomic(state, state.join(format!("{p}.key")), key.trim().as_bytes())?;
     model_catalog::remove(&state.join(format!("{p}.logged-out")))?;
     println!("Saved {p} credential");
     Ok(())
@@ -425,21 +425,18 @@ fn configure_context(
     settings: &settings::Settings,
 ) -> Result<()> {
     let keep_recent_tokens = settings.retention(id, model);
-    let path = state.join(format!("catalog-{id}.json"));
     let catalog = Catalog::read(state)?;
-    let window = if id == "router" {
-        catalog
+    let window = match catalog.resolve(id) {
+        Some(ProviderKind::Router) => catalog
             .routes
             .get(model)
             .context("unknown virtual model")?
-            .window(&catalog)
-    } else if let Some(ep) = catalog.providers.get(id) {
-        Some(ep.model(model)?.context_window)
-    } else if PROVIDERS.contains(&id) && path.try_exists()? {
-        let rows: Vec<(String, Option<u64>)> = serde_json::from_slice(&fs::read(path)?)?;
-        rows.iter().find(|(m, _)| m == model).and_then(|r| r.1)
-    } else {
-        None
+            .window(&catalog),
+        Some(ProviderKind::Custom(ep)) => Some(ep.model(model)?.context_window),
+        Some(ProviderKind::Subscription(_) | ProviderKind::Builtin(_)) => {
+            Listing::read(state, id)?.window(model)
+        }
+        None => None,
     };
     let mut s = db.load()?;
     if s.model_window != window
@@ -1034,31 +1031,32 @@ fn run(
             provider: p.into(),
             model: m.into(),
         };
-        let inner: Box<dyn Provider + Send> = if p == "router" {
-            ensure!(
-                !model_catalog::logged_out(state, p)?,
-                "router is logged out"
-            );
-            Box::new(routing::Router {
-                id,
-                state: state.into(),
-                route: configured
-                    .routes
-                    .get(m)
-                    .context("unknown virtual model")?
-                    .clone(),
-                connect: provider,
-                persist: persist_default,
-                last_price: None,
-            })
-        } else {
-            Box::new(IdentifiedProvider {
-                persist_default,
-                inner: provider(state, p, m)?,
-                id,
-                prices: routing::prices(state, &configured, p, m)?,
-            })
-        };
+        let inner: Box<dyn Provider + Send> =
+            if let Some(ProviderKind::Router) = configured.resolve(p) {
+                ensure!(
+                    !model_catalog::logged_out(state, p)?,
+                    "router is logged out"
+                );
+                Box::new(routing::Router {
+                    id,
+                    state: state.into(),
+                    route: configured
+                        .routes
+                        .get(m)
+                        .context("unknown virtual model")?
+                        .clone(),
+                    connect: provider,
+                    persist: persist_default,
+                    last_price: None,
+                })
+            } else {
+                Box::new(IdentifiedProvider {
+                    persist_default,
+                    inner: provider(state, p, m)?,
+                    id,
+                    prices: routing::prices(state, &configured, p, m)?,
+                })
+            };
         match panda_providers::jev::Jev::from_env() {
             Ok(judge) => Ok(Box::new(panda_providers::jev::NativeProvider {
                 inner,
@@ -1116,6 +1114,15 @@ fn run(
             return Ok((id.provider.clone(), id.model.clone()));
         }
         initial_model(&selected, &automation::Options::default())
+    };
+    // Re-read the session after a switch: its model, its context settings, then the transcript.
+    let reload = |db: &mut Disk,
+                  screen: &mut Screen,
+                  settings: &settings::Settings|
+     -> Result<(String, String, Mode)> {
+        let (p, model) = restore_model(db)?;
+        configure_context(db, &state, &p, &model, settings)?;
+        Ok((p, model, show(db, screen)?))
     };
     let mut db = disk.context("terminal mode requires a saved session")?;
     let mut mode = show(&db, &mut screen)?;
@@ -1342,9 +1349,7 @@ fn run(
                     screen.clipboard = None;
                     screen.clear();
                     screen.footer.usage.clear();
-                    (p, model) = restore_model(&mut db)?;
-                    configure_context(&mut db, &state, &p, &model, &settings)?;
-                    mode = show(&db, &mut screen)?;
+                    (p, model, mode) = reload(&mut db, &mut screen, &settings)?;
                 }
                 ":tree" if interactive => {
                     let mut entries = db.tree_entries()?;
@@ -1415,9 +1420,7 @@ fn run(
                         };
                     };
                     screen.clear();
-                    (p, model) = restore_model(&mut db)?;
-                    configure_context(&mut db, &state, &p, &model, &settings)?;
-                    mode = show(&db, &mut screen)?;
+                    (p, model, mode) = reload(&mut db, &mut screen, &settings)?;
                     let text = match draft {
                         Some(Message::User(text)) => {
                             screen.recalled_images = Some(Vec::new());
@@ -1467,9 +1470,7 @@ fn run(
                 }
                 ":context" | ":compact" => {
                     let action = line[first.len()..].trim();
-                    if (first == ":compact" || first == ":context")
-                        && (action == "info" || (first == ":context" && action.is_empty()))
-                    {
+                    if action == "info" || (first == ":context" && action.is_empty()) {
                         let session = db.load()?;
                         let info = native_compaction::context_info(
                             &session,
@@ -1528,7 +1529,7 @@ fn run(
                             s.estimated_tokens(&tools.system()?, &tools.schemas_for(&s)),
                             s.token_budget(),
                             s.context_budget.map_or_else(|| "unset".into(), |n| n.to_string()),
-                            s.checkpoint.as_ref().map_or(0, |c| c.through)
+                            s.checkpoint_through()
                         ),
                     );
                     if let Some(pointer) = s.checkpoint.and_then(|c| c.recovery) {
@@ -1583,9 +1584,7 @@ fn run(
                         sdk::SessionHost::switch(&mut db, Some(id))?;
                         screen.clear();
                         screen.footer.usage.clear();
-                        (p, model) = restore_model(&mut db)?;
-                        configure_context(&mut db, &state, &p, &model, &settings)?;
-                        mode = show(&db, &mut screen)?
+                        (p, model, mode) = reload(&mut db, &mut screen, &settings)?
                     }
                 }
                 ":login" | ":model" if line == first => {
@@ -1691,7 +1690,9 @@ fn run(
                         )?;
                     }
                     let id = provider_id(words.next().unwrap_or(&p))?;
-                    let browser = if interactive && subscription(id) {
+                    let browser = if interactive
+                        && matches!(catalog.resolve(id), Some(ProviderKind::Subscription(_)))
+                    {
                         let options = ["Open browser".to_owned(), "Use device code".to_owned()];
                         let Some(i) = picker::choose("Sign in to OpenAI Codex", &options, 0)?
                         else {
@@ -1798,11 +1799,14 @@ fn run(
                         };
                         let (id, m) = canonical_model(id, m);
                         ensure!(catalog.ids().contains(&id), "unknown provider");
-                        if id == "router" {
-                            ensure!(catalog.routes.contains_key(m), "unknown virtual model {m}");
-                        }
-                        if let Some(ep) = catalog.providers.get(id) {
-                            ep.model(m)?;
+                        match catalog.resolve(id) {
+                            Some(ProviderKind::Router) => {
+                                ensure!(catalog.routes.contains_key(m), "unknown virtual model {m}")
+                            }
+                            Some(ProviderKind::Custom(ep)) => {
+                                ep.model(m)?;
+                            }
+                            _ => {}
                         }
                         let mut selected_effort = None;
                         if let Some(effort) = words.next() {
@@ -1822,9 +1826,7 @@ fn run(
                             },
                             selected_effort,
                         )?;
-                        let mut temp = tempfile::NamedTempFile::new_in(&state)?;
-                        serde_json::to_writer(&mut temp, &(id, m))?;
-                        temp.persist(&selected)?;
+                        write_json_atomic(&state, &selected, &(id, m))?;
                         (p, model) = (id.into(), m.into());
                         configure_context(&mut db, &state, &p, &model, &settings)?;
                     }

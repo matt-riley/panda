@@ -4,7 +4,7 @@ use anyhow::Result;
 use panda_core::{Cancel, Emit, Event};
 use panda_core::{
     ToolDetails, ToolOutput,
-    sdk::{ShellFailure, ShellOutcome},
+    sdk::{ShellOutcome, ToolFailure},
 };
 use std::{
     collections::VecDeque,
@@ -89,14 +89,14 @@ impl Capture {
                 images: vec![],
                 details: Some(ToolDetails::Shell { outcome }),
             }),
-            Ok(s) => Err(ShellFailure {
+            Ok(s) => Err(ToolFailure {
                 diagnostic: format!("command {s}\n{}{note}", outcome.output),
-                outcome,
+                details: ToolDetails::Shell { outcome },
             }
             .into()),
-            Err(e) if cancelled => Err(ShellFailure {
+            Err(e) if cancelled => Err(ToolFailure {
                 diagnostic: format!("{e}\n{}{note}", outcome.output),
-                outcome,
+                details: ToolDetails::Shell { outcome },
             }
             .into()),
             Err(e) => Err(anyhow::anyhow!("{e}\n{}{note}", outcome.output)),

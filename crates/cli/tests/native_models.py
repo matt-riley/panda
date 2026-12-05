@@ -5,12 +5,13 @@ import json
 import struct
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from harness import saved_session
 
 BIN = str(Path(sys.argv[1]).resolve())
 MODELS = {"a": "claude-fixture", "r": "responses-fixture", "g": "gemini-3-fixture"}
@@ -169,10 +170,6 @@ def exercise(server, root):
             assert result.returncode == 0, (result.stdout, result.stderr)
         return result.stdout
 
-    def session(sid):
-        with sqlite3.connect(state / "sessions.sqlite3") as db:
-            return json.loads(db.execute("select data from sessions where id=?", (sid,)).fetchone()[0])
-
     for i, (f, next_f) in enumerate([("a", "r"), ("r", "g"), ("g", "a")], start=1):
         (state / "model.json").write_text(json.dumps([f, MODELS[f]]))
         REQUESTS.clear()
@@ -212,7 +209,7 @@ def exercise(server, root):
             assert "signed-thought" in json.dumps(second)
             assert first["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low"
             assert first["tools"][0]["functionDeclarations"][0]["name"] == "read"
-        readings = session(i)["usage"]
+        readings = saved_session(state, i)["usage"]
         assert [(u["input"], u["output"], u["cache_read"]) for u in readings] == [(12, 3, 2)] * 2, readings
         run("--print", "--session", i, "--provider", next_f, "--model", MODELS[next_f], "continue in a different family")
         follow = REQUESTS[-1][3]
@@ -224,7 +221,7 @@ def exercise(server, root):
     assert "Responder · a/claude-fixture" in records and "Responder · r/responses-fixture" in records, records
     assert [r[0] for r in REQUESTS[-2:]] == ["a", "r"]
     assert REQUESTS[-1][3]["reasoning"]["effort"] == "low"
-    assert session(4)["model"] == {"provider": "router", "model": "auto"}
+    assert saved_session(state, 4)["model"] == {"provider": "router", "model": "auto"}
     path = root / "routed.jsonl"
     run("--export-session", 4, path)
     answers = [row["message"] for row in map(json.loads, path.read_text().splitlines())
@@ -278,7 +275,7 @@ def exercise(server, root):
             assert messages[-1]["role"]=="toolResult" and messages[-1]["toolCallId"]=="pi-call"
             assert messages[-1]["toolName"]=="read"
         assert "peacock-731" in json.dumps(REQUESTS[1][3])
-        assert [(r["input"],r["output"]) for r in session(done["session_id"])["usage"]]==[(12,3)]*2
+        assert [(r["input"],r["output"]) for r in saved_session(state, done["session_id"])["usage"]]==[(12,3)]*2
 
     for mode, path, wire in [("websocket", "socket", "ws"), ("auto", "fallback", "r")]:
         providers["r"].update(transport=mode, baseUrl=f"http://127.0.0.1:{server.server_port}/{path}/v1")

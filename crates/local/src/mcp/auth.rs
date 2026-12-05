@@ -1,18 +1,14 @@
 //! OAuth authorization-code login for a registered public MCP client.
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url, header};
-use ring::{
-    digest,
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::{ErrorKind, Write},
     net::IpAddr,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -37,7 +33,7 @@ struct Grant {
     expires: Option<u64>,
 }
 fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+    Ok(panda_core::oauth::unix_time()?.as_secs())
 }
 fn endpoint(raw: &str, allow_loopback: bool) -> Result<Url> {
     let url = Url::parse(raw).context("invalid OAuth endpoint")?;
@@ -174,14 +170,12 @@ impl Credentials {
         let (mut authorize, token) = self.discover(&client).await?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let redirect = format!("http://{}/callback", listener.local_addr()?);
-        let mut random = [0u8; 64];
-        SystemRandom::new()
-            .fill(&mut random)
+        let panda_core::oauth::Pkce {
+            verifier,
+            state,
+            challenge,
+        } = panda_core::oauth::Pkce::generate()
             .map_err(|_| anyhow::anyhow!("secure random generator unavailable"))?;
-        let state = URL_SAFE_NO_PAD.encode(&random[..32]);
-        let verifier = URL_SAFE_NO_PAD.encode(&random[32..]);
-        let challenge =
-            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
         authorize.query_pairs_mut().extend_pairs([
             ("client_id", self.client_id.as_str()),
             ("response_type", "code"),

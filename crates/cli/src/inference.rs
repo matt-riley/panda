@@ -47,7 +47,7 @@ fn capabilities(mode: Mode) -> Vec<ToolDefinition> {
     definitions
 }
 
-fn image_url(mime: &str, data: &str) -> Result<String> {
+pub(crate) fn image_url(mime: &str, data: &str) -> Result<String> {
     ensure!(
         data.len() <= (8_usize * 1024 * 1024).div_ceil(3) * 4,
         "image exceeds size limit"
@@ -162,11 +162,9 @@ impl Models<'_> {
             let mut models = BTreeSet::new();
             if provider == "router" {
                 models.extend(self.catalog.routes.keys().cloned());
-            } else if let Some(text) = panda_local::resources::optional_text(
-                &self.state.join(format!("catalog-{provider}.json")),
-            )? {
-                let cached: Vec<(String, Option<u64>)> = serde_json::from_str(&text)?;
-                models.extend(cached.into_iter().map(|(model, _)| model));
+            } else {
+                let cached = crate::model_catalog::Listing::read_resource(self.state, provider)?;
+                models.extend(cached.models.into_iter().map(|(model, _)| model));
             }
             if let Some(id) = &session.model
                 && id.provider == provider

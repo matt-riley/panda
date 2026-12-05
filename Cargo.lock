@@ -1330,6 +1330,7 @@ name = "panda-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "proptest",
  "regex",
  "ring",

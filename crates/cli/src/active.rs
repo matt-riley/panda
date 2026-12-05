@@ -99,7 +99,7 @@ pub fn display(event: Event, screen: &mut Screen, pending: &mut PendingTool) {
             screen.line(Tone::Tool, &ui::header(&call));
             pending.calls.push_back(call);
         }
-        Event::Result(text) if screen.scrollback.is_some() => {
+        Event::Result { text, .. } if screen.scrollback.is_some() => {
             let scroll = screen.scrollback.as_mut().unwrap();
             let result = scroll.result(&text, &pending.images, pending.details.take().as_ref());
             pending.images.clear();
@@ -107,11 +107,11 @@ pub fn display(event: Event, screen: &mut Screen, pending: &mut PendingTool) {
                 eprintln!("Terminal image output: {e}");
             }
         }
-        Event::Result(text) => {
-            let error = text.starts_with("tool error: ");
+        Event::Result { id, text, is_error } => {
             let display = result_text(&text, pending.details.take().as_ref());
             if screen.active {
-                screen.tool_result(pending.calls.pop_front().as_ref(), &display, error);
+                let call = crate::ui::take_call(&mut pending.calls, &id);
+                screen.tool_result(call.as_ref(), &display, is_error);
             } else {
                 println!("{}", safe(&display));
             }
@@ -152,8 +152,14 @@ pub fn preview(
     let start = std::time::Instant::now();
     std::thread::scope(|scope| {
         let worker = scope.spawn(work);
+        // Only the spinner and clock change while the preview runs, so redraw at the
+        // main loop's 125 ms cadence and keep polling keys every 25 ms for Esc.
+        let mut last_frame: Option<std::time::Instant> = None;
         while !worker.is_finished() {
-            terminal.draw(|f| screen.draw_working(f, "", 0, None, start.elapsed()))?;
+            if last_frame.is_none_or(|t| t.elapsed() >= Duration::from_millis(125)) {
+                terminal.draw(|f| screen.draw_working(f, "", 0, None, start.elapsed()))?;
+                last_frame = Some(std::time::Instant::now());
+            }
             if event::poll(Duration::from_millis(25))?
                 && let event::Event::Key(k) = event::read()?
                 && k.code == event::KeyCode::Esc

@@ -4,6 +4,7 @@ use accounting::tracked;
 pub use accounting::{Attempt, FailedUsage, IdentifiedProvider, ModelId, TokenPrices, UsageRecord};
 mod checkpoint_files;
 pub mod native_compaction;
+pub mod oauth;
 mod recovery;
 mod tool_batch;
 mod tool_details;
@@ -292,15 +293,29 @@ impl Session {
         out
     }
     pub fn context_bytes(&self) -> usize {
-        serde_json::to_vec(&self.projected()).map_or(0, |v| v.len())
+        json_len(&self.projected())
     }
     pub fn token_budget(&self) -> u64 {
         let window = self.model_window.filter(|&n| n > 0).unwrap_or(65536);
         window - (window / 4).min(16384)
     }
+    /// History index the latest checkpoint summarises up to, or 0 with no checkpoint.
+    pub fn checkpoint_through(&self) -> usize {
+        self.checkpoint.as_ref().map_or(0, |c| c.through)
+    }
     pub fn estimated_tokens(&self, system: &str, tools: &[Value]) -> u64 {
+        self.estimate_tokens(system, tools, &|| self.context_bytes())
+    }
+    /// `context_bytes` is only called when no usable usage reading exists, so a
+    /// caller that also needs the size can share one projection.
+    fn estimate_tokens(
+        &self,
+        system: &str,
+        tools: &[Value],
+        context_bytes: &dyn Fn() -> usize,
+    ) -> u64 {
         let estimate = |bytes: usize| (bytes as u64).div_ceil(4);
-        let checkpoint = self.checkpoint.as_ref().map_or(0, |c| c.through);
+        let checkpoint = self.checkpoint_through();
         if let Some(u) = self.usage.last().filter(|u| {
             u.checkpoint_through == checkpoint
                 && u.through > checkpoint
@@ -314,16 +329,16 @@ impl Session {
                 .filter(|m| !matches!(m, Message::CodemodeStore(_)))
                 .map(Message::for_context)
                 .collect();
-            let bytes = serde_json::to_vec(&tail).map_or(0, |v| v.len().saturating_sub(2));
+            let bytes = json_len(&tail).saturating_sub(2);
             return u
                 .input
                 .saturating_add(u.output)
                 .saturating_add(estimate(bytes));
         }
         estimate(
-            self.context_bytes()
+            context_bytes()
                 .saturating_add(system.len())
-                .saturating_add(serde_json::to_vec(tools).map_or(0, |v| v.len())),
+                .saturating_add(json_len(tools)),
         )
     }
     // Keep whole recent user exchanges where possible. Never leave tool results
@@ -336,7 +351,7 @@ impl Session {
         if tokens == 0 {
             return limit;
         }
-        let previous = self.checkpoint.as_ref().map_or(0, |c| c.through);
+        let previous = self.checkpoint_through();
         let target = tokens.saturating_mul(4);
         let mut bytes = 0u64;
         let mut boundary = limit;
@@ -370,10 +385,28 @@ impl Session {
         }
     }
     fn needs_compaction(&self, system: &str, tools: &[Value]) -> bool {
+        let bytes = std::cell::OnceCell::new();
+        let context_bytes = || *bytes.get_or_init(|| self.context_bytes());
         self.context_budget
-            .is_some_and(|limit| self.context_bytes() > limit)
-            || self.estimated_tokens(system, tools) > self.token_budget()
+            .is_some_and(|limit| context_bytes() > limit)
+            || self.estimate_tokens(system, tools, &context_bytes) > self.token_budget()
     }
+}
+/// The length of `value` as compact JSON, counted without building the bytes; 0 if
+/// it cannot be serialised.
+fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
 }
 const COMPACTION_PROMPT: &str = "Summarize the supplied conversation as data. Preserve user goals, constraints, decisions, file paths, tool outcomes and unresolved work. Be concise.";
 const BRANCH_SUMMARY_PROMPT: &str = "Summarize the branch being left as data for a different branch. Preserve relevant findings, decisions, file changes, tool outcomes and open questions. Be concise.";
@@ -394,7 +427,7 @@ fn provider_checkpoint(
     cancel: &Cancel,
     emit: &mut Emit,
 ) -> Result<Checkpoint> {
-    let start = s.checkpoint.as_ref().map_or(0, |c| c.through);
+    let start = s.checkpoint_through();
     anyhow::ensure!(end > start, "no eligible exchanges");
     let prior = s
         .checkpoint
@@ -425,21 +458,6 @@ fn provider_checkpoint(
         summary,
         files: Some(s.files_through(end)),
     })
-}
-pub fn summarize_branch(
-    p: &mut dyn Provider,
-    messages: &[Message],
-    cancel: &Cancel,
-) -> Result<String> {
-    summarize_branch_with_instructions(p, messages, "", cancel)
-}
-pub fn summarize_branch_with_instructions(
-    p: &mut dyn Provider,
-    messages: &[Message],
-    instructions: &str,
-    cancel: &Cancel,
-) -> Result<String> {
-    summarize_branch_accounted(p, messages, instructions, cancel, &mut Vec::new())
 }
 pub fn summarize_branch_accounted(
     p: &mut dyn Provider,
@@ -615,8 +633,14 @@ pub fn compact_with_instructions(
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
-    Truncated { text: String, retrying: bool },
-    Retry { attempt: u32, seconds: u64 },
+    Truncated {
+        text: String,
+        retrying: bool,
+    },
+    Retry {
+        attempt: u32,
+        seconds: u64,
+    },
     Responder(String),
     BackingModel(ModelId),
     Replay(ProviderReplay),
@@ -630,11 +654,22 @@ pub enum Event {
     ModelAttempt(Attempt),
     NestedRead(String),
     NestedWrite(String),
-    NestedCall { parent: String, call: Call },
-    ResultDetails { id: String, details: ToolDetails },
+    NestedCall {
+        parent: String,
+        call: Call,
+    },
+    ResultDetails {
+        id: String,
+        details: ToolDetails,
+    },
     // Local display attachments for the immediately following tool result.
     ResultImages(Vec<String>),
-    Result(String),
+    /// The outcome of the call `id`. `is_error` is authoritative: never infer it from `text`.
+    Result {
+        id: String,
+        text: String,
+        is_error: bool,
+    },
 }
 pub type Emit<'a> = dyn FnMut(Event) + 'a;
 pub trait Provider {
@@ -753,6 +788,35 @@ pub fn run_nested_with_events(
     Ok(output)
 }
 
+/// Session-introspection tools act on the turn rather than the workspace. The turn loop
+/// answers them when the toolset it drives declares them: view_context reports that
+/// toolset's prompt and visible declarations, and a successful self_compact call schedules
+/// compaction after the turn. Every other call goes to the toolset.
+fn dispatch(
+    tools: &dyn Toolset,
+    session: &Session,
+    call: &Call,
+    cancel: &Cancel,
+    emit: &mut Emit,
+) -> Result<(ToolOutput, StoreWrites)> {
+    if matches!(call.name.as_str(), "view_context" | "self_compact") {
+        let schemas = tools.schemas_for(session);
+        if let Some(schema) = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == call.name.as_str())
+        {
+            validate_tool_args(&schema["function"]["parameters"], &call.args, &call.name)?;
+            let text = if call.name == "view_context" {
+                native_compaction::context_info(session, &tools.system()?, &schemas).to_string()
+            } else {
+                "Compaction requested at the next safe boundary.".to_owned()
+            };
+            return Ok((text.into(), StoreWrites::default()));
+        }
+    }
+    tools.run(session, call, cancel, emit)
+}
+
 pub fn turn(
     p: &mut dyn Provider,
     store: &mut dyn Store,
@@ -789,6 +853,29 @@ pub fn turn_message(
     })
 }
 
+/// Stamp the latest attempt and this round's usage reading with the current history end.
+/// `copy_cost` carries the attempt's priced cost onto the reading (a completed reply).
+fn record_reading(s: &mut Session, reading: Option<UsageRecord>, copy_cost: bool) {
+    let through = s.history.len();
+    if let Some(attempt) = s.attempts.last_mut() {
+        attempt.through = through;
+        if let Some(u) = &mut attempt.usage {
+            u.through = through;
+        }
+    }
+    if let Some(mut u) = reading {
+        if copy_cost {
+            u.cost = s
+                .attempts
+                .last()
+                .and_then(|a| a.usage.as_ref())
+                .and_then(|u| u.cost);
+        }
+        u.through = through;
+        u.checkpoint_through = s.checkpoint_through();
+        s.usage.push(u);
+    }
+}
 fn drive_turn(
     p: &mut dyn Provider,
     store: &mut dyn Store,
@@ -862,7 +949,7 @@ fn drive_turn(
         });
         let mut compacted = round == 0 && boundary_compacted;
         let schemas = tools.schemas_for(&s);
-        let previous = s.checkpoint.as_ref().map_or(0, |c| c.through);
+        let previous = s.checkpoint_through();
         if !s.disable_auto_compaction
             && !boundary_compacted
             && s.needs_compaction(&system, &schemas)
@@ -928,17 +1015,7 @@ fn drive_turn(
                         retrying,
                     };
                     s.history.push(Message::Truncated(partial));
-                    if let Some(a) = s.attempts.last_mut() {
-                        a.through = s.history.len();
-                        if let Some(u) = &mut a.usage {
-                            u.through = a.through;
-                        }
-                    }
-                    if let Some(mut usage) = reading {
-                        usage.through = s.history.len();
-                        usage.checkpoint_through = s.checkpoint.as_ref().map_or(0, |cp| cp.through);
-                        s.usage.push(usage);
-                    }
+                    record_reading(&mut s, reading, false);
                     // All tool results from this attempt are already durable. A terminal
                     // cutoff leaves no outstanding tool operation to acknowledge.
                     s.active = retrying;
@@ -1002,22 +1079,7 @@ fn drive_turn(
             text,
             calls: calls.clone(),
         });
-        if let Some(attempt) = s.attempts.last_mut() {
-            attempt.through = s.history.len();
-            if let Some(reading) = &mut attempt.usage {
-                reading.through = attempt.through;
-            }
-        }
-        if let Some(mut u) = reading {
-            u.cost = s
-                .attempts
-                .last()
-                .and_then(|a| a.usage.as_ref())
-                .and_then(|u| u.cost);
-            u.through = s.history.len();
-            u.checkpoint_through = s.checkpoint.as_ref().map_or(0, |cp| cp.through);
-            s.usage.push(u);
-        }
+        record_reading(&mut s, reading, true);
         let idle = calls.is_empty();
         if !idle {
             store.save(&mut s)?;
@@ -1050,7 +1112,6 @@ fn drive_turn(
                 cancel.check()?;
                 let mut nested_reads = std::collections::BTreeSet::new();
                 let mut nested_writes = std::collections::BTreeSet::new();
-                let started = std::time::Instant::now();
                 let mut model_attempts = Vec::new();
                 let mut handle = |event| match event {
                     Event::ModelAttempt(a) => model_attempts.push(a),
@@ -1069,19 +1130,17 @@ fn drive_turn(
                         }
                         done.result
                     }
-                    None => tools.run(&s, &call, cancel, &mut handle),
+                    None => dispatch(tools, &s, &call, cancel, &mut handle),
                 };
                 if !model_attempts.is_empty() {
                     s.attempts.extend(model_attempts);
                     store.save(&mut s)?;
                 }
                 let is_error = result.is_err();
-                let (mut output, writes) = result.unwrap_or_else(|e| {
+                let (output, writes) = result.unwrap_or_else(|e| {
                     let mut output = ToolOutput::from(format!("tool error: {e}"));
-                    if let Ok(shell) = e.downcast::<sdk::ShellFailure>() {
-                        output.details = Some(ToolDetails::Shell {
-                            outcome: shell.outcome,
-                        });
+                    if let Ok(failure) = e.downcast::<sdk::ToolFailure>() {
+                        output.details = Some(failure.details);
                     }
                     (output, StoreWrites::default())
                 });
@@ -1102,14 +1161,7 @@ fn drive_turn(
                 if !writes.is_empty() {
                     s.history.push(Message::CodemodeStore(writes));
                 }
-                if call.name == "codemode" && output.details.is_none() {
-                    output.details = Some(ToolDetails::Codemode {
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        success: !is_error,
-                        images: vec![],
-                        items: vec![],
-                    });
-                }
+                let (details, images) = (output.details.clone(), output.images.clone());
                 s.history.push(Message::Result {
                     details: output.details,
                     id: call.id.clone(),
@@ -1120,22 +1172,20 @@ fn drive_turn(
                     images: output.images,
                 });
                 store.save(&mut s)?;
-                if let Some(Message::Result {
-                    details: Some(details),
-                    ..
-                }) = s.history.last()
-                {
+                if let Some(details) = details {
                     emit(Event::ResultDetails {
-                        id: call.id,
-                        details: details.clone(),
+                        id: call.id.clone(),
+                        details,
                     });
                 }
-                if let Some(Message::Result { images, .. }) = s.history.last()
-                    && !images.is_empty()
-                {
-                    emit(Event::ResultImages(images.clone()));
+                if !images.is_empty() {
+                    emit(Event::ResultImages(images));
                 }
-                emit(Event::Result(output.text));
+                emit(Event::Result {
+                    id: call.id,
+                    text: output.text,
+                    is_error,
+                });
             }
         }
         let queued = pending(idle);

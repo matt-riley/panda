@@ -4,18 +4,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, RequestBuilder, Url};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::Path, time::Duration};
 
 pub(crate) const CODEX: &str = "openai-codex";
 const OPENAI_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub(crate) fn now() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?)
+    Ok(panda_core::oauth::unix_time()?.as_millis().try_into()?)
 }
 fn database(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("subscriptions.sqlite3"))?;
@@ -193,18 +187,13 @@ fn callback_code(target: &str, state: &str) -> Result<String> {
         .context("login declined or missing code")
 }
 pub(crate) async fn browser_login(client: &Client) -> Result<Value> {
-    use ring::{
-        digest,
-        rand::{SecureRandom, SystemRandom},
-    };
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let mut nonce = [0u8; 64];
-    SystemRandom::new()
-        .fill(&mut nonce)
+    let panda_core::oauth::Pkce {
+        verifier,
+        state,
+        challenge,
+    } = panda_core::oauth::Pkce::generate()
         .map_err(|_| anyhow::anyhow!("random generator unavailable"))?;
-    let verifier = URL_SAFE_NO_PAD.encode(&nonce[..32]);
-    let state = URL_SAFE_NO_PAD.encode(&nonce[32..]);
-    let challenge = URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
     let redirect = "http://localhost:1455/auth/callback";
     let mut url = Url::parse("https://auth.openai.com/oauth/authorize")?;
     url.query_pairs_mut().extend_pairs([
