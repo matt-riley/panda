@@ -674,6 +674,16 @@ mod tests {
                     .map(|l| serde_json::from_str(l).unwrap())
                     .collect();
                 assert!(events.iter().any(|v| v["event"]["type"] == "calling"));
+                // panda-v1 wire: a tool result's data is its text, not an object.
+                let results: Vec<_> = events
+                    .iter()
+                    .filter(|v| v["event"]["type"] == "result")
+                    .collect();
+                assert!(!results.is_empty(), "{out}");
+                assert!(
+                    results.iter().all(|v| v["event"]["data"].is_string()),
+                    "{out}"
+                );
                 assert!(
                     events
                         .iter()

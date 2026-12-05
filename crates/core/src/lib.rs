@@ -665,11 +665,23 @@ pub enum Event {
     // Local display attachments for the immediately following tool result.
     ResultImages(Vec<String>),
     /// The outcome of the call `id`. `is_error` is authoritative: never infer it from `text`.
+    /// On the `panda-v1` wire it stays `{"type":"result","data":"<text>"}`.
+    #[serde(serialize_with = "result_wire")]
     Result {
         id: String,
         text: String,
         is_error: bool,
     },
+}
+/// The `panda-v1` JSON shape of `Event::Result`: the text alone, as before the event
+/// carried its call id and error flag.
+fn result_wire<S: serde::Serializer>(
+    _id: &str,
+    text: &str,
+    _is_error: &bool,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(text)
 }
 pub type Emit<'a> = dyn FnMut(Event) + 'a;
 pub trait Provider {
