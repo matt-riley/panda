@@ -174,6 +174,26 @@ impl StatusLine for Footer {
     }
 }
 
+/// Display rows wrapped at `width`. `starts[i]` is where source row `i` begins in
+/// `rows`; rows from `dirty` on are stale. Streaming only touches the tail, so a
+/// frame re-wraps from the first changed row instead of the whole transcript.
+#[derive(Default)]
+struct Wrapped {
+    width: usize,
+    rows: Vec<DisplayRow>,
+    starts: Vec<usize>,
+    dirty: usize,
+}
+impl Wrapped {
+    /// Rewrap everything: the width, the visible set or a row's expansion changed.
+    fn invalidate(&mut self) {
+        self.width = 0;
+    }
+    /// Source row `row` and every row after it changed or were appended.
+    fn touch(&mut self, row: usize) {
+        self.dirty = self.dirty.min(row);
+    }
+}
 pub struct Screen {
     pub scrollback: Option<crate::scrollback::Scrollback>,
     _alternate: Option<AlternateScreen>,
@@ -190,7 +210,7 @@ pub struct Screen {
     color: bool,
     rows: Vec<Row>,
     // Cache wrapped transcript rows across editor repaints and page navigation.
-    wrapped: Mutex<(usize, Vec<DisplayRow>)>,
+    wrapped: Mutex<Wrapped>,
     replies: std::collections::HashMap<usize, crate::markdown::Reply>,
     current_reply: Option<usize>,
     pub footer: Footer,
@@ -237,7 +257,7 @@ impl Screen {
             println!("{text}");
             return;
         }
-        self.wrapped.get_mut().unwrap().0 = 0;
+        self.wrapped.get_mut().unwrap().touch(self.rows.len());
         self.rows.extend(
             safe(text)
                 .replace('\t', "    ")
@@ -260,12 +280,12 @@ impl Screen {
         }
     }
     fn reply(&mut self) -> &mut crate::markdown::Reply {
-        self.wrapped.get_mut().unwrap().0 = 0;
         let index = *self.current_reply.get_or_insert_with(|| {
             let i = self.rows.len();
             self.rows.push((Tone::Text, String::new()));
             i
         });
+        self.wrapped.get_mut().unwrap().touch(index);
         self.replies.entry(index).or_default()
     }
     pub fn end_reply(&mut self) {
@@ -285,7 +305,10 @@ impl Screen {
         self.end_reply();
     }
     pub fn delta(&mut self, tone: Tone, text: &str) {
-        self.wrapped.get_mut().unwrap().0 = 0;
+        self.wrapped
+            .get_mut()
+            .unwrap()
+            .touch(self.rows.len().saturating_sub(1));
         let clean = safe(text).replace('\t', "    ");
         let mut parts = clean.split('\n');
         let first = parts.next().unwrap_or_default();
@@ -299,7 +322,7 @@ impl Screen {
         self.rows.extend(parts.map(|line| (tone, line.to_owned())));
     }
     pub fn clear(&mut self) {
-        self.wrapped.get_mut().unwrap().0 = 0;
+        self.wrapped.get_mut().unwrap().invalidate();
         self.rows.clear();
         self.replies.clear();
         self.current_reply = None;
@@ -357,41 +380,64 @@ impl Screen {
         )
     }
     fn reflow(&self, width: usize) {
-        let mut cache = self.wrapped.lock().unwrap();
-        if cache.0 != width {
-            cache.0 = width;
-            cache.1.clear();
-            let mut skip = 0;
-            for (i, (tone, s)) in self.rows.iter().enumerate() {
-                if i < skip || (*tone == Tone::Thought && !self.thoughts) {
-                    continue;
-                }
-                if let Some(reply) = self.replies.get(&i) {
-                    cache
-                        .1
-                        .extend(reply.rows(width).into_iter().map(DisplayRow::Markdown));
-                    continue;
-                }
-                if (self.expanded || self.selected_tool == Some(i))
-                    && let Some((end, full)) = self.previews.get(&i)
-                {
-                    skip = *end;
-                    for line in full.lines() {
-                        cache.1.extend(
-                            wrap(line, width)
-                                .into_iter()
-                                .map(|s| DisplayRow::Plain(*tone, s)),
-                        );
-                    }
-                } else {
-                    cache.1.extend(
-                        wrap(s, width)
+        let mut guard = self.wrapped.lock().unwrap();
+        let cache = &mut *guard;
+        if cache.width != width {
+            cache.width = width;
+            cache.dirty = 0;
+        }
+        let mut from = cache.dirty.min(cache.starts.len()).min(self.rows.len());
+        if from == self.rows.len() && cache.starts.len() == from {
+            cache.dirty = usize::MAX;
+            return;
+        }
+        // An expanded preview replaces the rows it covers; restart at its first row.
+        if let Some(start) = self
+            .previews
+            .iter()
+            .filter(|&(&i, (end, _))| {
+                i < from && from < *end && (self.expanded || self.selected_tool == Some(i))
+            })
+            .map(|(&i, _)| i)
+            .min()
+        {
+            from = start;
+        }
+        let keep = cache.starts.get(from).copied().unwrap_or(cache.rows.len());
+        cache.rows.truncate(keep);
+        cache.starts.truncate(from);
+        let mut skip = 0;
+        for (i, (tone, s)) in self.rows.iter().enumerate().skip(from) {
+            cache.starts.push(cache.rows.len());
+            if i < skip || (*tone == Tone::Thought && !self.thoughts) {
+                continue;
+            }
+            if let Some(reply) = self.replies.get(&i) {
+                cache
+                    .rows
+                    .extend(reply.rows(width).into_iter().map(DisplayRow::Markdown));
+                continue;
+            }
+            if (self.expanded || self.selected_tool == Some(i))
+                && let Some((end, full)) = self.previews.get(&i)
+            {
+                skip = *end;
+                for line in full.lines() {
+                    cache.rows.extend(
+                        wrap(line, width)
                             .into_iter()
                             .map(|s| DisplayRow::Plain(*tone, s)),
                     );
                 }
+            } else {
+                cache.rows.extend(
+                    wrap(s, width)
+                        .into_iter()
+                        .map(|s| DisplayRow::Plain(*tone, s)),
+                );
             }
         }
+        cache.dirty = usize::MAX;
     }
     pub fn body(&self) -> String {
         let (w, h) = Self::dimensions();
@@ -401,12 +447,12 @@ impl Screen {
         let live: Vec<_> = self.live.lines().rev().take(3).collect();
         let count = h.saturating_sub(5 + input_rows + live.len());
         let end = cache
-            .1
+            .rows
             .len()
-            .saturating_sub(self.offset.min(cache.1.len().saturating_sub(count)));
+            .saturating_sub(self.offset.min(cache.rows.len().saturating_sub(count)));
         let start = end.saturating_sub(count);
         let mut out = String::new();
-        for row in &cache.1[start..end] {
+        for row in &cache.rows[start..end] {
             out.push_str(&match row {
                 DisplayRow::Plain(tone, s) => tone.paint(s, self.color),
                 DisplayRow::Markdown(line) => crate::markdown::ansi(line, self.color),
@@ -432,7 +478,7 @@ impl Screen {
         } else {
             Some(index)
         };
-        self.wrapped.lock().unwrap().0 = 0;
+        self.wrapped.lock().unwrap().invalidate();
         Ok(())
     }
     pub fn live_chunk(&mut self, chunk: &str) {
@@ -514,9 +560,9 @@ impl Screen {
             .collect();
         let room = usize::from(history.height).saturating_sub(live.len());
         let mut lines: Vec<_> = cached
-            .1
+            .rows
             .iter()
-            .skip(cached.1.len().saturating_sub(room))
+            .skip(cached.rows.len().saturating_sub(room))
             .map(|row| {
                 let (tone, text) = match row {
                     DisplayRow::Plain(t, s) => (t, s),
@@ -604,7 +650,7 @@ impl Screen {
         let mut engine = editor.take().unwrap();
         if self.active {
             engine = engine.with_status_line(Box::new(self.footer.clone()));
-            self.wrapped.lock().unwrap().0 = 0;
+            self.wrapped.lock().unwrap().invalidate();
             execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
         }
         let signal = loop {
@@ -621,7 +667,7 @@ impl Screen {
                         }
                         Err(e) => self.line(Tone::Removed, &e.to_string()),
                     }
-                    self.wrapped.lock().unwrap().0 = 0;
+                    self.wrapped.lock().unwrap().invalidate();
                     continue;
                 }
                 if action == "expand" || action == "thoughts" {
@@ -636,7 +682,7 @@ impl Screen {
                             }
                             Err(e) => self.line(Tone::Removed, &e.to_string()),
                         }
-                        self.wrapped.lock().unwrap().0 = 0;
+                        self.wrapped.lock().unwrap().invalidate();
                         continue;
                     }
                     if action == "expand" {
@@ -644,7 +690,7 @@ impl Screen {
                     } else {
                         self.thoughts = !self.thoughts;
                     }
-                    self.wrapped.lock().unwrap().0 = 0;
+                    self.wrapped.lock().unwrap().invalidate();
                     continue;
                 }
                 let (w, h) = Self::dimensions();
@@ -655,7 +701,7 @@ impl Screen {
                 self.offset = if action == "page-up" {
                     self.offset
                         .saturating_add(page)
-                        .min(self.wrapped.lock().unwrap().1.len().saturating_sub(page))
+                        .min(self.wrapped.lock().unwrap().rows.len().saturating_sub(page))
                 } else {
                     self.offset.saturating_sub(page)
                 };
@@ -776,6 +822,57 @@ impl Screen {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn snapshot(screen: &Screen) -> Vec<String> {
+        screen
+            .wrapped
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| match row {
+                DisplayRow::Plain(tone, s) => tone.paint(s, false),
+                DisplayRow::Markdown(line) => crate::markdown::ansi(line, false),
+            })
+            .collect()
+    }
+
+    proptest! {
+        /// Re-wrapping only the changed tail gives exactly what a full rebuild gives.
+        #[test]
+        fn incremental_reflow_matches_full_rebuild(
+            steps in prop::collection::vec((0u8..6, "[a-z \\n#*`]{0,24}"), 1..40),
+            width in 4usize..40,
+        ) {
+            let mut screen = Screen::open(false).unwrap();
+            screen.active = true;
+            for (n, (kind, text)) in steps.iter().enumerate() {
+                match kind {
+                    0 => screen.line(Tone::Dim, text),
+                    1 => screen.stream(text),
+                    2 => screen.finish_reply(text),
+                    3 => screen.delta(Tone::Thought, text),
+                    4 => screen.delta(Tone::Text, text),
+                    _ => {
+                        let call = Call {
+                            id: format!("c{n}"),
+                            name: "read".into(),
+                            args: serde_json::json!({}),
+                        };
+                        screen.tool_result(Some(&call), &format!("{text}\n{text}"), false);
+                        if n % 3 == 0 {
+                            screen.select_tool(&call.id).unwrap();
+                        }
+                    }
+                }
+                screen.reflow(width);
+                let incremental = snapshot(&screen);
+                screen.wrapped.get_mut().unwrap().invalidate();
+                screen.reflow(width);
+                prop_assert_eq!(incremental, snapshot(&screen));
+            }
+        }
+    }
 
     #[test]
     fn streamed_reply_matches_reopening_the_saved_session() {
