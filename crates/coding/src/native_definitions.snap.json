@@ -1,0 +1,699 @@
+[
+  {
+    "definitions": [
+      {
+        "access": "stateful",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Request a checkpoint after this turn. Optional note is model-authored reference material.",
+            "name": "self_compact",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "note": {
+                  "maxLength": 4000,
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Inspect context usage, cache state, compaction thresholds, prompt sections and visible tool declarations.",
+            "name": "view_context",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {},
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Read applicable AGENTS.md files for a workspace file, from outermost to nearest.",
+            "name": "instructions",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "List immediate entries in a workspace directory, including dotfiles, in lexical order. Returns items with name and type. Pass next_offset as offset for the next page.",
+            "name": "ls",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Workspace-relative directory. Defaults to the workspace root.",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "List workspace files in lexical order, respecting .gitignore. Use glob to filter paths and next_offset to fetch the next page.",
+            "name": "repo_map",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "glob": {
+                  "description": "Match workspace-relative paths. Use *.rs at the root or **/*.rs at any depth.",
+                  "type": "string"
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Limit discovery to a workspace-relative directory or file. Defaults to the workspace root.",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "Find matching lines in workspace files, respecting .gitignore. The query is literal by default. Set regex to true for a Rust regular expression. Use glob to filter paths and next_offset to fetch the next page.",
+            "name": "search",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "context": {
+                  "description": "Lines on each side of a hit. Positive values add before and after arrays of text in file order. Only hits count toward the offset. Defaults to 0.",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "glob": {
+                  "description": "Match workspace-relative paths. Use *.rs at the root or **/*.rs at any depth.",
+                  "type": "string"
+                },
+                "ignoreCase": {
+                  "description": "Case-insensitive matching for literal or regex queries. Defaults to false.",
+                  "type": "boolean"
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Limit discovery to a workspace-relative directory or file. Defaults to the workspace root.",
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "regex": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "file",
+        "schema": {
+          "function": {
+            "description": "Read a workspace file as UTF-8 text or a PNG, JPEG, GIF or WebP image. Text accepts a one-based offset (first line) and limit (line count).",
+            "name": "read",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "limit": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Find installed Markdown skills.",
+            "name": "skill_search",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "query": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Read a discovered SKILL.md path.",
+            "name": "skill_load",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "Look up a completed shell tool call by id on this branch. Returns output, exitCode, elapsedMs when recorded, cancelled, truncated and fullOutputPath when available.",
+            "name": "shell_result",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      }
+    ],
+    "mode": "Plan"
+  },
+  {
+    "definitions": [
+      {
+        "access": "stateful",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Request a checkpoint after this turn. Optional note is model-authored reference material.",
+            "name": "self_compact",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "note": {
+                  "maxLength": 4000,
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Inspect context usage, cache state, compaction thresholds, prompt sections and visible tool declarations.",
+            "name": "view_context",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {},
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Read applicable AGENTS.md files for a workspace file, from outermost to nearest.",
+            "name": "instructions",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "List immediate entries in a workspace directory, including dotfiles, in lexical order. Returns items with name and type. Pass next_offset as offset for the next page.",
+            "name": "ls",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Workspace-relative directory. Defaults to the workspace root.",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "List workspace files in lexical order, respecting .gitignore. Use glob to filter paths and next_offset to fetch the next page.",
+            "name": "repo_map",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "glob": {
+                  "description": "Match workspace-relative paths. Use *.rs at the root or **/*.rs at any depth.",
+                  "type": "string"
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Limit discovery to a workspace-relative directory or file. Defaults to the workspace root.",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "Find matching lines in workspace files, respecting .gitignore. The query is literal by default. Set regex to true for a Rust regular expression. Use glob to filter paths and next_offset to fetch the next page.",
+            "name": "search",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "context": {
+                  "description": "Lines on each side of a hit. Positive values add before and after arrays of text in file order. Only hits count toward the offset. Defaults to 0.",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "glob": {
+                  "description": "Match workspace-relative paths. Use *.rs at the root or **/*.rs at any depth.",
+                  "type": "string"
+                },
+                "ignoreCase": {
+                  "description": "Case-insensitive matching for literal or regex queries. Defaults to false.",
+                  "type": "boolean"
+                },
+                "offset": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "description": "Limit discovery to a workspace-relative directory or file. Defaults to the workspace root.",
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "regex": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "file",
+        "schema": {
+          "function": {
+            "description": "Read a workspace file as UTF-8 text or a PNG, JPEG, GIF or WebP image. Text accepts a one-based offset (first line) and limit (line count).",
+            "name": "read",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "limit": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "offset": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Find installed Markdown skills.",
+            "name": "skill_search",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "query": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Read a discovered SKILL.md path.",
+            "name": "skill_load",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "mutate",
+        "namespace": "workspace",
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Write UTF-8 text to a workspace file.",
+            "name": "write",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "text"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "mutate",
+        "namespace": "workspace",
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Apply exact replacements to one file and return one diff. Supply either old and new, or a nonempty edits array of {old, new} pairs. Each old must be nonempty, unique in the original file, and disjoint from every other target. The entire batch is applied or rejected together.",
+            "name": "edit",
+            "parameters": {
+              "additionalProperties": false,
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "new": {},
+                    "old": {},
+                    "path": {}
+                  },
+                  "required": [
+                    "old",
+                    "new"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "edits": {},
+                    "path": {}
+                  },
+                  "required": [
+                    "edits"
+                  ],
+                  "type": "object"
+                }
+              ],
+              "properties": {
+                "edits": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "new": {
+                        "type": "string"
+                      },
+                      "old": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "old",
+                      "new"
+                    ],
+                    "type": "object"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "new": {
+                  "type": "string"
+                },
+                "old": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "read",
+        "namespace": "workspace",
+        "output": "json",
+        "schema": {
+          "function": {
+            "description": "Look up a completed shell tool call by id on this branch. Returns output, exitCode, elapsedMs when recorded, cancelled, truncated and fullOutputPath when available.",
+            "name": "shell_result",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      },
+      {
+        "access": "mutate",
+        "namespace": null,
+        "output": "text",
+        "schema": {
+          "function": {
+            "description": "Run a shell command in the workspace. Long output returns the tail and a full log path for line-range reads.",
+            "name": "shell",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "default": 120,
+                  "description": "Time limit in seconds.",
+                  "maximum": 600,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      }
+    ],
+    "mode": "Code"
+  }
+]
