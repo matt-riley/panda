@@ -248,9 +248,15 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
         result => Ok(Some(result?)),
     }
 }
+/// As a resource: no symlink anywhere in the path, a regular file, at most 1 MiB.
+fn read_resource(path: &Path) -> Result<Option<Vec<u8>>> {
+    Ok(panda_local::resources::optional_text(path)?.map(String::into_bytes))
+}
 
-fn read_legacy<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    Ok(match read_optional(path)? {
+type Reader = fn(&Path) -> Result<Option<Vec<u8>>>;
+
+fn read_legacy<T: serde::de::DeserializeOwned + Default>(read: Reader, path: &Path) -> Result<T> {
+    Ok(match read(path)? {
         Some(bytes) => serde_json::from_slice(&bytes)?,
         None => T::default(),
     })
@@ -259,10 +265,18 @@ fn read_legacy<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<
 impl Listing {
     /// The cached listing for `id`, empty when none is cached.
     pub fn read(state: &Path, id: &str) -> Result<Self> {
+        Self::read_with(state, id, read_optional)
+    }
+    /// For the Codemode model list, which reads on behalf of scripts: refuse symlinks
+    /// and oversized files as other script-facing resources do.
+    pub fn read_resource(state: &Path, id: &str) -> Result<Self> {
+        Self::read_with(state, id, read_resource)
+    }
+    fn read_with(state: &Path, id: &str, read: Reader) -> Result<Self> {
         if !valid_provider(id) {
             return Ok(Self::default());
         }
-        let models = match read_optional(&state.join(format!("catalog-{id}.json")))? {
+        let models = match read(&state.join(format!("catalog-{id}.json")))? {
             Some(bytes) => match serde_json::from_slice(&bytes)? {
                 StoredListing::Current(listing) => return Ok(listing),
                 StoredListing::Legacy(models) => models,
@@ -274,10 +288,10 @@ impl Listing {
             .is_some_and(|b| matches!(b.wire, crate::builtins::Wire::Codex));
         Ok(Self {
             models,
-            prices: read_legacy(&state.join(format!("catalog-{id}-prices.json")))?,
-            output_limits: read_legacy(&state.join(format!("catalog-{id}-output.json")))?,
+            prices: read_legacy(read, &state.join(format!("catalog-{id}-prices.json")))?,
+            output_limits: read_legacy(read, &state.join(format!("catalog-{id}-output.json")))?,
             efforts: if subscription {
-                read_legacy(&state.join("codex-efforts.json"))?
+                read_legacy(read, &state.join("codex-efforts.json"))?
             } else {
                 BTreeMap::new()
             },
@@ -435,6 +449,21 @@ pub fn rpc_model(state: &Path, id: &panda_core::ModelId) -> Result<serde_json::V
 mod tests {
     use super::Listing;
     use std::fs;
+
+    #[test]
+    fn script_facing_listing_refuses_a_symlinked_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        // Canonical, so the only symlink in the path is the cache file itself.
+        let dir = &temp.path().canonicalize().unwrap();
+        fs::write(dir.join("elsewhere.json"), r#"[["m",1]]"#).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("elsewhere.json"),
+            dir.join("catalog-openrouter.json"),
+        )
+        .unwrap();
+        assert!(Listing::read_resource(dir, "openrouter").is_err());
+        assert_eq!(Listing::read(dir, "openrouter").unwrap().models.len(), 1);
+    }
 
     #[test]
     fn listing_reads_the_legacy_layout() {
