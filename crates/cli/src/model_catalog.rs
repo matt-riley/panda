@@ -142,7 +142,7 @@ impl Catalog {
                     ep.model(&target.model)?;
                 } else {
                     ensure!(
-                        crate::PROVIDERS.contains(&target.provider.as_str()),
+                        crate::builtins::builtin(&target.provider).is_some(),
                         "unknown backing provider {}",
                         target.provider
                     );
@@ -153,17 +153,15 @@ impl Catalog {
     }
 
     pub fn ids(&self) -> Vec<&str> {
-        crate::PROVIDERS
-            .iter()
-            .copied()
-            .chain(
-                self.providers
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|id| !crate::PROVIDERS.contains(id)),
-            )
-            .chain((!self.routes.is_empty()).then_some("router"))
-            .collect()
+        let mut ids: Vec<&str> = crate::builtins::ids().collect();
+        ids.extend(
+            self.providers
+                .keys()
+                .map(String::as_str)
+                .filter(|id| crate::builtins::builtin(id).is_none()),
+        );
+        ids.extend((!self.routes.is_empty()).then_some("router"));
+        ids
     }
 }
 
@@ -304,18 +302,13 @@ pub fn rpc_model(state: &Path, id: &panda_core::ModelId) -> Result<serde_json::V
             "reasoning":!route.efforts.is_empty(),"input":if route.image.is_some(){vec!["text","image"]}else{vec!["text"]}}),
         );
     }
-    let (api, url) = match id.provider.as_str() {
-        "deepseek" => ("openai-completions", "https://api.deepseek.com"),
-        "openrouter" => ("openai-completions", "https://openrouter.ai/api/v1"),
-        "openai-codex" => ("openai-codex-responses", "https://chatgpt.com/backend-api"),
-        name if panda_providers::native::builtin(name).is_some() => {
-            let (family, url) = panda_providers::native::builtin(name).unwrap();
-            (family.name(), url)
-        }
-        _ => return Ok(json!({"id":id.model,"name":id.model,"provider":id.provider})),
+    let Some((builtin, (api, url))) =
+        crate::builtins::builtin(&id.provider).and_then(|b| Some((b, b.rpc_wire()?)))
+    else {
+        return Ok(json!({"id":id.model,"name":id.model,"provider":id.provider}));
     };
     let mut value = json!({"id":id.model,"name":id.model,"provider":id.provider,"api":api,"baseUrl":url,
-        "reasoning":true,"input":if id.provider=="deepseek"{vec!["text"]}else{vec!["text","image"]}});
+        "reasoning":true,"input":if builtin.images{vec!["text","image"]}else{vec!["text"]}});
     let path = state.join(format!("catalog-{}.json", id.provider));
     if path.try_exists()? {
         let rows: Vec<(String, Option<u64>)> = serde_json::from_slice(&fs::read(path)?)?;
