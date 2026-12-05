@@ -1,4 +1,19 @@
-# Pi features to port to Panda
+# Panda backlog and historical Pi comparison
+
+## Current backlog
+
+| Priority | Work | Acceptance check |
+|---|---|---|
+| Next | Run a real change with the current release and Pi version. Start with the [daily-use verification](daily-use-verification.md), then try one workflow it did not cover: configure a trusted MCP server, discover a deferred tool, and call it from Codemode. | Verify the result, restart, and confirm the selected branch still has its tool history. Confirm the same project server is unavailable when trust is declined. |
+| When needed | Expand RPC compatibility for a named Pi client that cannot use the current adapter. | Capture the missing command in a client fixture and preserve the existing Panda protocol. |
+
+**Already shipped:** For current CLI, session, resource, and RPC behavior see the [README](../README.md). This includes reproducible one-shot runs, paginated search, portable sessions, cross-workspace resume (`--all-sessions` and `--resume-any`), prompt templates, [Markdown packages and MCP](workspace-resources.md), Codemode, and a versioned Pi RPC adapter. [0.1.25](../CHANGELOG.md#0125---2026-11-24) added provider transport controls, MCP management, and metered model operations; [0.1.26](../CHANGELOG.md#0126---2026-11-24) added Linux offline transfer. Interactive coding still requires macOS.
+
+**Deferred:** Executable extensions, remote execution, detached jobs, and interactive Linux/Windows support are not active ports. Revisit them when a concrete workflow needs them; see the [product scope decisions](pi-product-scope.md).
+
+## Historical comparison (0.1.12)
+
+The original assessment below is preserved as a snapshot. Its proposed ports are not a current to-do list.
 
 We compared Panda 0.1.12 (`143851c`) with Pi main (`5a14e69`) on 18 November 2026. The priorities cover the Rust coding harness and its terminal and programmatic hosts. The comparison mentions Pi's optional tools and other products where they affect a porting decision. [Panda snapshot][panda] · [Pi snapshot][pi] · [Panda's first-release goals](initial-plan/PLAN.md)
 

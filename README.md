@@ -234,6 +234,8 @@ Embedded Rust hosts use `panda_core::sdk::SessionSdk` with `panda_memory::Memory
 
 [Pi behavior and Rust test mapping](docs/pi-feature-map.md)
 
+See the [backlog](docs/pi-porting-backlog.md) for current follow-ups and the historical Pi comparison.
+
 ## Test and fuzz
 
 ```sh
