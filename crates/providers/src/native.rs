@@ -139,9 +139,7 @@ impl Provider for NativeApi {
         } else {
             history::body(self, s, h, tools, effort)?
         };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = crate::pool::direct()?;
         let mut request = client
             .post(self.url()?)
             .header("accept", "text/event-stream");
@@ -158,10 +156,7 @@ impl Provider for NativeApi {
                 Family::Gemini => request.header("x-goog-api-key", &self.api.key),
             };
         }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(cancellable(cancel, async {
+        crate::pool::runtime()?.block_on(cancellable(cancel, async {
             if self.transport != Transport::Sse
                 && self.family.wire() == Family::Responses
                 && let Some(reply) = websocket::request(self, &body, cancel, emit).await?
