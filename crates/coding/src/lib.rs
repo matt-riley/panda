@@ -434,6 +434,48 @@ mod tests {
         }
     }
 
+    /// Every native declaration, per mode, exactly as providers and the scheduler see it.
+    #[test]
+    fn native_definitions_match_snapshot() {
+        let c = Coding {
+            workspace: Trap,
+            skills: Trap,
+        };
+        let modes = [Mode::Plan, Mode::Code].map(|mode| {
+            let definitions: Vec<Value> = c
+                .definitions(mode)
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "access": match d.access {
+                            Access::Read => "read",
+                            Access::Mutate => "mutate",
+                            Access::Stateful => "stateful",
+                        },
+                        "output": match d.output {
+                            OutputKind::Text => "text",
+                            OutputKind::Json => "json",
+                            OutputKind::File => "file",
+                        },
+                        "namespace": d.namespace,
+                        "schema": d.schema,
+                    })
+                })
+                .collect();
+            json!({"mode": format!("{mode:?}"), "definitions": definitions})
+        });
+        let actual = serde_json::to_string_pretty(&modes).unwrap() + "\n";
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/native_definitions.snap.json"
+        );
+        if std::env::var_os("PANDA_UPDATE_SNAPSHOTS").is_some() {
+            std::fs::write(path, &actual).unwrap();
+            return;
+        }
+        assert_eq!(actual, include_str!("native_definitions.snap.json"));
+    }
+
     #[test]
     fn plan_blocks_mutation_at_dispatch() {
         let c = Coding {
