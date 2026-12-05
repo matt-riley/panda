@@ -76,6 +76,83 @@ fn reads_and_finishes() {
     assert!(!m.0.active);
 }
 #[test]
+fn view_context_reports_the_driven_toolsets_prompt_and_declarations() {
+    struct Outer;
+    impl Toolset for Outer {
+        fn system(&self) -> Result<String> {
+            Ok("outer\nAvailable skills:\nlint".into())
+        }
+        fn definitions(&self, _: Mode) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                schema: json!({"type":"function","function":{"name":"view_context",
+                    "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}),
+                access: Access::Read,
+                output: OutputKind::Text,
+                namespace: None,
+            }]
+        }
+        fn run(
+            &self,
+            _: &Session,
+            c: &Call,
+            _: &Cancel,
+            _: &mut Emit,
+        ) -> Result<(ToolOutput, StoreWrites)> {
+            panic!("{} reached the toolset", c.name)
+        }
+    }
+    struct Inspect;
+    impl Provider for Inspect {
+        fn reply(
+            &mut self,
+            _: &str,
+            h: &[Message],
+            _: &[Value],
+            _: &Cancel,
+            _: &mut Emit,
+        ) -> Result<(String, Vec<Call>)> {
+            Ok(match h.last().unwrap() {
+                Message::User(_) => (
+                    "".into(),
+                    vec![Call {
+                        id: "v".into(),
+                        name: "view_context".into(),
+                        args: json!({}),
+                    }],
+                ),
+                _ => ("done".into(), vec![]),
+            })
+        }
+    }
+    let mut m = Memory::default();
+    turn(
+        &mut Inspect,
+        &mut m,
+        &Outer,
+        "ask".into(),
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let Some(Message::Result {
+        text,
+        is_error: false,
+        ..
+    }) = m.0.history.get(2)
+    else {
+        panic!("missing view_context result: {:?}", m.0.history)
+    };
+    let info: Value = serde_json::from_str(text).unwrap();
+    let sections: Vec<_> = info["promptSections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["section"].as_str().unwrap())
+        .collect();
+    assert!(sections.contains(&"available skills"), "{sections:?}");
+    assert_eq!(info["visibleTools"][0]["name"], "view_context");
+}
+#[test]
 fn incomplete_tool_exchange_requires_explicit_recovery() {
     let mut m = Memory(Session {
         active: true,

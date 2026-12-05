@@ -788,6 +788,35 @@ pub fn run_nested_with_events(
     Ok(output)
 }
 
+/// Session-introspection tools act on the turn rather than the workspace. The turn loop
+/// answers them when the toolset it drives declares them: view_context reports that
+/// toolset's prompt and visible declarations, and a successful self_compact call schedules
+/// compaction after the turn. Every other call goes to the toolset.
+fn dispatch(
+    tools: &dyn Toolset,
+    session: &Session,
+    call: &Call,
+    cancel: &Cancel,
+    emit: &mut Emit,
+) -> Result<(ToolOutput, StoreWrites)> {
+    if matches!(call.name.as_str(), "view_context" | "self_compact") {
+        let schemas = tools.schemas_for(session);
+        if let Some(schema) = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == call.name.as_str())
+        {
+            validate_tool_args(&schema["function"]["parameters"], &call.args, &call.name)?;
+            let text = if call.name == "view_context" {
+                native_compaction::context_info(session, &tools.system()?, &schemas).to_string()
+            } else {
+                "Compaction requested at the next safe boundary.".to_owned()
+            };
+            return Ok((text.into(), StoreWrites::default()));
+        }
+    }
+    tools.run(session, call, cancel, emit)
+}
+
 pub fn turn(
     p: &mut dyn Provider,
     store: &mut dyn Store,
@@ -1101,7 +1130,7 @@ fn drive_turn(
                         }
                         done.result
                     }
-                    None => tools.run(&s, &call, cancel, &mut handle),
+                    None => dispatch(tools, &s, &call, cancel, &mut handle),
                 };
                 if !model_attempts.is_empty() {
                     s.attempts.extend(model_attempts);
