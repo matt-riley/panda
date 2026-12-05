@@ -193,18 +193,13 @@ fn callback_code(target: &str, state: &str) -> Result<String> {
         .context("login declined or missing code")
 }
 pub(crate) async fn browser_login(client: &Client) -> Result<Value> {
-    use ring::{
-        digest,
-        rand::{SecureRandom, SystemRandom},
-    };
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    let mut nonce = [0u8; 64];
-    SystemRandom::new()
-        .fill(&mut nonce)
+    let panda_core::oauth::Pkce {
+        verifier,
+        state,
+        challenge,
+    } = panda_core::oauth::Pkce::generate()
         .map_err(|_| anyhow::anyhow!("random generator unavailable"))?;
-    let verifier = URL_SAFE_NO_PAD.encode(&nonce[..32]);
-    let state = URL_SAFE_NO_PAD.encode(&nonce[32..]);
-    let challenge = URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
     let redirect = "http://localhost:1455/auth/callback";
     let mut url = Url::parse("https://auth.openai.com/oauth/authorize")?;
     url.query_pairs_mut().extend_pairs([

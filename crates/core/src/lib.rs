@@ -4,6 +4,7 @@ use accounting::tracked;
 pub use accounting::{Attempt, FailedUsage, IdentifiedProvider, ModelId, TokenPrices, UsageRecord};
 mod checkpoint_files;
 pub mod native_compaction;
+pub mod oauth;
 mod recovery;
 mod tool_batch;
 mod tool_details;
