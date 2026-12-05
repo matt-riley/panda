@@ -1,20 +1,16 @@
 """Exercise model routing, scoped cycling, credentials, attribution and metering over real HTTP."""
 import base64
-import fcntl
 import json
 import os
-import pty
-import select
-import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from harness import saved_session, spawn
 
 binary = str(Path(sys.argv[1]).resolve())
 requests = []
@@ -104,10 +100,6 @@ def exercise(port, root):
             assert result.returncode == 0, (result.stdout, result.stderr)
         return result.stdout + result.stderr
 
-    def snapshot(sid):
-        with sqlite3.connect(state / "sessions.sqlite3") as database:
-            return json.loads(database.execute("SELECT data FROM sessions WHERE id=?", (sid,)).fetchone()[0])
-
     def check_route(provider, model, image_input=None):
         path, key, body = requests[-1]
         assert (path, key) == (f"/{provider}/v1/chat/completions", f"Bearer key-{provider}")
@@ -133,7 +125,7 @@ def exercise(port, root):
         assert check_route("a", model, model == "vision")["reasoning"]["effort"] == effort
     run("--print", "--session", 2, "--provider", "local-b", "--model", "remote", "transient override")
     check_route("b", "remote")
-    assert snapshot(2)["model"]["model"] == "vision"
+    assert saved_session(state, 2)["model"]["model"] == "vision"
     archive = root / "roundtrip.jsonl"
     run("--export-session", 2, archive)
     records = [json.loads(row) for row in archive.read_text().splitlines()]
@@ -142,8 +134,8 @@ def exercise(port, root):
     assert responders == [("local-a", "gpt-text"), ("local-a", "vision"),
                           ("local-a", "vision"), ("local-b", "router-backend-v2")], responders
     imported = json.loads(run("--import-session", archive))["session_id"]
-    assert [item["model"] for item in snapshot(imported)["responders"].values()] == [m for _, m in responders]
-    assert snapshot(imported)["model"]["model"] == "vision"
+    assert [item["model"] for item in saved_session(state, imported)["responders"].values()] == [m for _, m in responders]
+    assert saved_session(state, imported)["model"]["model"] == "vision"
     run("--print", "--session", imported, "next")
     assert check_route("a", "vision")["reasoning"]["effort"] == "high"
 
@@ -155,7 +147,7 @@ def exercise(port, root):
                 if "Private transcript · " in line]
     assert len(pointers) == 2 and pointers[0] == pointers[1], pointers
     sid = imported + 1
-    before = snapshot(sid)["attempts"]
+    before = saved_session(state, sid)["attempts"]
     assert [(a["purpose"], a["outcome"], a["cost_source"]) for a in before] == [
         ("turn", "failed", "reported"), ("turn", "ok", "catalog"), ("compaction", "ok", "reported")], before
     assert abs(before[1]["usage"]["cost"] - 0.0003) < 1e-10
@@ -164,11 +156,11 @@ def exercise(port, root):
     assert before[2]["usage"]["cost"] == 0.125
     report = run("--continue", stdin=":usage\n:q\n")
     assert "known $0.126300" in report and "0.001000 (reported)" in report and "compaction" in report, report
-    assert snapshot(sid)["attempts"] == before
-    assert snapshot(2)["attempts"][-1]["cost_source"] == "unknown"
+    assert saved_session(state, sid)["attempts"] == before
+    assert saved_session(state, 2)["attempts"][-1]["cost_source"] == "unknown"
 
     warmed = run("--continue", stdin=":warm\n:usage\n:q\n")
-    after = snapshot(sid)
+    after = saved_session(state, sid)
     assert len(after["attempts"]) == len(before) + 1, warmed
     assert after["attempts"][-1]["purpose"] == "warm" and abs(after["attempts"][-1]["cost"] - 0.0003) < 1e-10
     assert "warm" in warmed and after["attempts"][:-1] == before
@@ -186,36 +178,18 @@ def exercise(port, root):
 
     # Start inside the requested scope and cycle using the real key binding.
     (state / "model.json").write_text(json.dumps(["local-b", "remote"]))
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(repo)
-        os.execve(binary, [binary, "--models", "local-a/gpt-text,local-a/vision:high"], env)
-    pending = bytearray()
-    def expect(marker):
-        deadline = time.monotonic() + 10
-        while marker not in pending:
-            assert time.monotonic() < deadline, (marker, bytes(pending[-3000:]))
-            if select.select([fd], [], [], 0.1)[0]:
-                chunk = os.read(fd, 65536)
-                pending.extend(chunk)
-                if b"\x1b[6n" in chunk:
-                    os.write(fd, b"\x1b[1;1R")
-        del pending[:pending.index(marker) + len(marker)]
-    try:
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
-        expect(b"local-a/gpt-text")
-        os.write(fd, b"\x10")
-        expect(b"local-a/vision")
-        os.write(fd, b"cycle wire\r")
-        expect(b"fixture answer")
+    argv = [binary, "--models", "local-a/gpt-text,local-a/vision:high"]
+    with spawn(argv, repo, env, size=(30, 120), timeout=10) as term:
+        term.expect(b"local-a/gpt-text")
+        term.send(b"\x10")
+        term.expect(b"local-a/vision")
+        term.send(b"cycle wire\r")
+        term.expect(b"fixture answer")
         assert check_route("a", "vision")["reasoning"]["effort"] == "high"
-        os.write(fd, b":logout local-a\r")
-        expect(b"not configured")
-        os.write(fd, b":q\r")
-        expect(b"\x1b[?1049l")
-    finally:
-        os.close(fd)
-        os.waitpid(pid, 0)
+        term.send(b":logout local-a\r")
+        term.expect(b"not configured")
+        term.send(b":q\r")
+        term.expect(b"\x1b[?1049l")
     count = len(requests)
     run("--print", "--no-session", "--provider", "local-a", "--model", "vision", "blocked", error="logged out")
     assert len(requests) == count
@@ -233,7 +207,7 @@ def exercise(port, root):
     run("--print", "--session", 1, "native boundary " + "猫" * 12000)
     run("--print", "--session", 1, "keep this exchange")
     native = run("--continue", stdin=":resume 1\n:compact\n:context\n:q\n")
-    saved = snapshot(1)
+    saved = saved_session(state, 1)
     assert "Compacted through" in native and "Reported usage:" in native, native
     assert saved["keepRecentTokens"] == 0 and saved["checkpoint"]["recovery"]
     assert saved["attempts"][-1]["model"]["provider"] == "local-a"
@@ -245,7 +219,7 @@ def exercise(port, root):
     run("--print", "--session", 1, "local compaction " + "猫" * 12000)
     run("--print", "--session", 1, "retain the latest exchange")
     run("--continue", stdin=":resume 1\n:compact\n:q\n")
-    assert snapshot(1)["checkpoint"]["through"] > saved["checkpoint"]["through"]
+    assert saved_session(state, 1)["checkpoint"]["through"] > saved["checkpoint"]["through"]
     assert all(path != "/jev/systemone" for path, _, _ in requests[count:])
 
     text["maxTokens"] = -1
