@@ -29,6 +29,12 @@ impl Prompt for Status<'_> {
     }
 }
 
+/// Remove and return the pending call a result answers, matched by id rather than order.
+pub fn take_call(calls: &mut std::collections::VecDeque<Call>, id: &str) -> Option<Call> {
+    let index = calls.iter().position(|c| c.id == id)?;
+    calls.remove(index)
+}
+
 pub fn inline(text: &str, limit: usize) -> String {
     let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
     let mut out: String = chars.by_ref().take(limit).collect();

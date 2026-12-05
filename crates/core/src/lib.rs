@@ -604,8 +604,14 @@ pub fn compact_with_instructions(
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
-    Truncated { text: String, retrying: bool },
-    Retry { attempt: u32, seconds: u64 },
+    Truncated {
+        text: String,
+        retrying: bool,
+    },
+    Retry {
+        attempt: u32,
+        seconds: u64,
+    },
     Responder(String),
     BackingModel(ModelId),
     Replay(ProviderReplay),
@@ -619,11 +625,22 @@ pub enum Event {
     ModelAttempt(Attempt),
     NestedRead(String),
     NestedWrite(String),
-    NestedCall { parent: String, call: Call },
-    ResultDetails { id: String, details: ToolDetails },
+    NestedCall {
+        parent: String,
+        call: Call,
+    },
+    ResultDetails {
+        id: String,
+        details: ToolDetails,
+    },
     // Local display attachments for the immediately following tool result.
     ResultImages(Vec<String>),
-    Result(String),
+    /// The outcome of the call `id`. `is_error` is authoritative: never infer it from `text`.
+    Result {
+        id: String,
+        text: String,
+        is_error: bool,
+    },
 }
 pub type Emit<'a> = dyn FnMut(Event) + 'a;
 pub trait Provider {
@@ -1110,14 +1127,18 @@ fn drive_turn(
                 store.save(&mut s)?;
                 if let Some(details) = details {
                     emit(Event::ResultDetails {
-                        id: call.id,
+                        id: call.id.clone(),
                         details,
                     });
                 }
                 if !images.is_empty() {
                     emit(Event::ResultImages(images));
                 }
-                emit(Event::Result(output.text));
+                emit(Event::Result {
+                    id: call.id,
+                    text: output.text,
+                    is_error,
+                });
             }
         }
         let queued = pending(idle);

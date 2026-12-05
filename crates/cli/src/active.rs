@@ -99,7 +99,7 @@ pub fn display(event: Event, screen: &mut Screen, pending: &mut PendingTool) {
             screen.line(Tone::Tool, &ui::header(&call));
             pending.calls.push_back(call);
         }
-        Event::Result(text) if screen.scrollback.is_some() => {
+        Event::Result { text, .. } if screen.scrollback.is_some() => {
             let scroll = screen.scrollback.as_mut().unwrap();
             let result = scroll.result(&text, &pending.images, pending.details.take().as_ref());
             pending.images.clear();
@@ -107,11 +107,11 @@ pub fn display(event: Event, screen: &mut Screen, pending: &mut PendingTool) {
                 eprintln!("Terminal image output: {e}");
             }
         }
-        Event::Result(text) => {
-            let error = text.starts_with("tool error: ");
+        Event::Result { id, text, is_error } => {
             let display = result_text(&text, pending.details.take().as_ref());
             if screen.active {
-                screen.tool_result(pending.calls.pop_front().as_ref(), &display, error);
+                let call = crate::ui::take_call(&mut pending.calls, &id);
+                screen.tool_result(call.as_ref(), &display, is_error);
             } else {
                 println!("{}", safe(&display));
             }

@@ -491,7 +491,7 @@ fn concurrent_reads_complete_in_order_before_serial_mutations() -> Result<()> {
             "start".into(),
             &Cancel::default(),
             &mut |e| {
-                if let Event::Result(text) = e {
+                if let Event::Result { text, .. } = e {
                     results.push(text)
                 }
             },
