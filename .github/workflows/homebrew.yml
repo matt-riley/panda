@@ -19,7 +19,7 @@ jobs:
     # Needs the commit that taught homebrew-formula.yml to mint from a GitHub
     # App (4.1.0); that lets the tap run on a short-lived installation token
     # scoped to one repository instead of a long-lived PAT.
-    uses: matt-riley/matt-riley-ci/.github/workflows/homebrew-formula.yml@8526bf82dbe51e5c0f5db5a2fe7ad09b03a60107 # v4.3.0
+    uses: matt-riley/matt-riley-ci/.github/workflows/homebrew-formula.yml@88ec9ce03e45b3d5c484800681777452a335e113 # v4.3.0
     with:
       tag: ${{ github.ref_name }}
       formula-name: panda
