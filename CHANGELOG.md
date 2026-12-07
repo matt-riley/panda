@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.28](https://github.com/matt-riley/panda/compare/v0.1.27...v0.1.28) (2026-12-07)
+
+
+### Bug Fixes
+
+* **codemode:** support rquickjs 0.15 ([#110](https://github.com/matt-riley/panda/issues/110)) ([33b198a](https://github.com/matt-riley/panda/commit/33b198af3cb260901ba7c73aae7df86deda7ac52))
+
 ## [0.1.27](https://github.com/matt-riley/panda/compare/v0.1.26...v0.1.27) (2026-12-05)
 
 
