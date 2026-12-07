@@ -1,7 +1,7 @@
 use super::*;
 use rquickjs::{
-    CatchResultExt, Context as JsContext, Ctx, Exception, Function, Promise, Runtime,
-    function::Constructor,
+    CatchResultExt, Context as JsContext, Ctx, Error as JsError, Exception, Function, Promise,
+    Runtime, function::Constructor,
 };
 use serde_json::value::RawValue;
 use std::{
@@ -33,14 +33,17 @@ fn run_script(ctx: &Ctx<'_>, code: &str) -> rquickjs::Result<()> {
     ctx.globals().remove("__flushTools")?;
     let promise: Promise = script.call(())?;
     let value: rquickjs::Value = loop {
-        if let Some(result) = promise.result() {
-            break result?;
-        }
-        if !ctx.execute_pending_job() && !flush.call::<_, bool>(())? {
-            return Err(Exception::throw_message(
-                ctx,
-                "Codemode is waiting on a promise with no pending tool",
-            ));
+        // Stop at script completion, not at the end of the microtask queue.
+        match promise.finish() {
+            Err(JsError::WouldBlock) => {
+                if !flush.call::<_, bool>(())? {
+                    return Err(Exception::throw_message(
+                        ctx,
+                        "Codemode is waiting on a promise with no pending tool",
+                    ));
+                }
+            }
+            result => break result?,
         }
     };
     if !value.is_undefined() {
@@ -281,6 +284,34 @@ pub fn worker() -> Result<()> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn completion_does_not_run_detached_jobs() {
+        let catalog = RawValue::from_string("[]".into()).unwrap();
+        let output = evaluate(
+            "await 0; queueMicrotask(() => text('detached')); return 'done';",
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(output.error, None);
+        assert_eq!(output.text, "done");
+    }
+
+    #[test]
+    fn pending_script_reports_stall_or_failed_job() {
+        let catalog = RawValue::from_string("[]".into()).unwrap();
+        for (code, diagnostic) in [
+            ("await new Promise(() => {});", "no pending tool"),
+            (
+                "queueMicrotask(() => { throw Error('job failed'); }); await 0;",
+                "job failed",
+            ),
+        ] {
+            let output = evaluate(code, &catalog).unwrap();
+            let error = output.error.unwrap();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    }
 
     proptest! {
         #[test]

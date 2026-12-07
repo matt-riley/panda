@@ -173,12 +173,14 @@ fn code_mode_orders_nested_writes_edits_and_reads() -> Result<()> {
     let base = coding(root.path())?;
     let enabled = Codemode::new(&base, EXE.as_ref(), &base.workspace.root);
     let script = r#"// @options: {"async":true}
-const results = await Promise.all([
+const [, , ordered] = await Promise.all([
     tools.write({path:"note",text:"first"}),
     tools.edit({path:"note",old:"first",new:"second"}),
     tools.read({path:"note"})
 ]);
-return results[2];"#;
+const reread = await tools.read({path:"note"});
+tools.write({path:"detached",text:"must not run"});
+return [ordered, reread];"#;
     let request = call("codemode", json!({"code":script}));
     for mode in [Mode::Plan, Mode::Code] {
         let selected = panda_coding::SelectedTools::new(&base, ["read".to_owned()].into())?;
@@ -190,9 +192,10 @@ return results[2];"#;
     assert!(!root.path().join("note").exists());
     assert_eq!(
         run_text(&enabled, Mode::Code, &request, &Cancel::default())?,
-        "second"
+        r#"["second","second"]"#
     );
     assert_eq!(fs::read_to_string(root.path().join("note"))?, "second");
+    assert!(!root.path().join("detached").exists());
     Ok(())
 }
 
