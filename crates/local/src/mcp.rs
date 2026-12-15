@@ -147,7 +147,9 @@ impl Server {
                 result = exchange => result,
                 _ = cancelled => Err(anyhow::anyhow!("cancelled")),
             };
-            if cancel.check().is_err()
+            if conn.is_poisoned() {
+                conn.close().await;
+            } else if cancel.check().is_err()
                 || outcome
                     .as_ref()
                     .is_err_and(|e| e.is::<tokio::time::error::Elapsed>())
@@ -159,6 +161,9 @@ impl Server {
                 });
                 let _ =
                     tokio::time::timeout(Duration::from_secs(1), conn.exchange(notice, None)).await;
+                if conn.is_poisoned() {
+                    conn.close().await;
+                }
             }
             outcome
         })
