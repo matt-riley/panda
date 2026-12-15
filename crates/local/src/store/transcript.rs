@@ -35,12 +35,24 @@ impl Disk {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut candidate = session.clone();
-        capture(&tx, self.id, &mut candidate)?;
-        save_snapshot(&tx, self.id, &mut candidate)?;
-        tx.commit()?;
-        *session = candidate;
-        Ok(())
+        let previous_revision = session.revision;
+        let previous_recovery = session
+            .checkpoint
+            .as_ref()
+            .and_then(|cp| cp.recovery.clone());
+        let outcome = (|| -> Result<()> {
+            capture(&tx, self.id, session)?;
+            save_snapshot(&tx, self.id, session)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if outcome.is_err() {
+            session.revision = previous_revision;
+            if let Some(cp) = &mut session.checkpoint {
+                cp.recovery = previous_recovery;
+            }
+        }
+        outcome
     }
     pub fn recover_transcript(&self, pointer: &str) -> Result<String> {
         self.transcript_if_present(pointer)?
@@ -62,10 +74,14 @@ impl Disk {
         Ok(bytes.map(String::from_utf8).transpose()?)
     }
 }
-pub(super) fn seed_fork(tx: &Transaction, id: i64, seed: &Session, bytes: &[u8]) -> Result<()> {
-    let mut s = seed.clone();
-    save_bytes(tx, id, &mut s, bytes)?;
-    save_snapshot(tx, id, &mut s)
+pub(super) fn seed_fork(
+    tx: &Transaction,
+    id: i64,
+    mut seed: Session,
+    bytes: &[u8],
+) -> Result<()> {
+    save_bytes(tx, id, &mut seed, bytes)?;
+    save_snapshot(tx, id, &mut seed)
 }
 
 #[cfg(test)]
@@ -186,5 +202,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 50);
+    }
+
+    #[test]
+    fn failed_commit_with_transcript_restores_prior_revision_and_recovery_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = Disk::open(dir.path(), dir.path(), None).unwrap();
+        let mut s = disk.load().unwrap();
+        s.history = vec![Message::User("first".into())];
+        s.checkpoint = Some(Checkpoint {
+            through: 1,
+            summary: "first summary".into(),
+            ..Default::default()
+        });
+        disk.save_checkpoint(&mut s).unwrap();
+        let prior_revision = s.revision;
+        let prior_pointer = s.checkpoint.as_ref().unwrap().recovery.clone();
+        assert!(prior_pointer.is_some());
+
+        // Advance the stored revision so `stale` fails in save_snapshot after capture().
+        let mut stale = s.clone();
+        s.history.push(Message::User("second".into()));
+        disk.save(&mut s).unwrap();
+
+        assert!(disk.save_checkpoint(&mut stale).is_err());
+        assert_eq!(stale.revision, prior_revision);
+        assert_eq!(
+            stale.checkpoint.as_ref().unwrap().recovery,
+            prior_pointer
+        );
     }
 }
