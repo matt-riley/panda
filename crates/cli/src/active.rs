@@ -265,7 +265,7 @@ pub fn run(
                 match event::read()? {
                     Input::Resize(..) => {}
                     Input::Paste(s) => {
-                        prompt.input(Input::Paste(safe(&s)));
+                        prompt.input(Input::Paste(safe(&s).replace('\t', "    ")));
                     }
                     Input::Key(key) if key.kind != KeyEventKind::Release => {
                         let draft = prompt.editor.current_buffer_contents();
