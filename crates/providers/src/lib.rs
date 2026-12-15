@@ -24,18 +24,29 @@ impl Stream {
                 self.partial.push(byte);
                 continue;
             }
-            let line = std::mem::take(&mut self.partial);
-            let line = std::str::from_utf8(&line)?.trim_end();
-            let Some(data) = line.strip_prefix("data:") else {
+            let parsed = {
+                let line = std::str::from_utf8(&self.partial)?.trim_end();
+                match line.strip_prefix("data:") {
+                    None => None,
+                    Some(data) => {
+                        ensure!(!self.done, "event after stream end");
+                        let data = data.trim_start();
+                        if data == "[DONE]" {
+                            Some(None)
+                        } else {
+                            Some(Some(serde_json::from_str::<Value>(data)?))
+                        }
+                    }
+                }
+            };
+            self.partial.clear();
+            let Some(item) = parsed else {
                 continue;
             };
-            let data = data.trim_start();
-            ensure!(!self.done, "event after stream end");
-            if data == "[DONE]" {
+            let Some(event) = item else {
                 self.done = true;
                 continue;
-            }
-            let event: Value = serde_json::from_str(data)?;
+            };
             if let Some(model) = event["model"].as_str() {
                 emit(Event::Responder(model.to_owned()));
             }
@@ -381,7 +392,7 @@ impl<A: std::borrow::Borrow<Api>> Provider for ChatProvider<A> {
 pub mod subscription;
 
 fn transport_error(error: reqwest::Error) -> anyhow::Error {
-    if error.is_connect() || error.is_timeout() || error.is_body() {
+    if error.is_connect() || error.is_timeout() || error.is_body() || error.is_decode() {
         return TransientFailure {
             reason: "provider connection interrupted".into(),
             retry_after: None,
@@ -499,6 +510,30 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn stream_reuses_partial_buffer_capacity_across_lines() {
+        let mut s = Stream::default();
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n";
+        s.push(line.as_bytes(), &mut |_| {}).unwrap();
+        let cap_after_first = s.partial.capacity();
+        assert!(cap_after_first >= line.len() - 1);
+        assert!(s.partial.is_empty());
+
+        let ptr = s.partial.as_ptr();
+        s.push(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n",
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(s.partial.capacity() >= cap_after_first);
+        if s.partial.capacity() == cap_after_first {
+            assert_eq!(s.partial.as_ptr(), ptr);
+        }
+        let (text, calls) = s.finish().unwrap();
+        assert_eq!(text, "hello world");
+        assert!(calls.is_empty());
     }
 }
 mod auth;
