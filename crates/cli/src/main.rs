@@ -1538,22 +1538,27 @@ fn run(
                 }
                 ":ack" => acknowledge(&mut db)?,
                 ":retry" => {
+                    let mut engine = make_provider(&state, &p, &model)?;
                     cancel.reset();
-                    if let Some(scroll) = &mut screen.scrollback {
-                        scroll.reset();
-                    }
-                    let mut pending = active::PendingTool::default();
-                    sdk::SessionSdk { host: &mut db }.retry(
-                        make_provider(&state, &p, &model)?.as_mut(),
+                    active::retry(
+                        engine.as_mut(),
+                        &mut db,
                         tools,
+                        options.delivery,
                         &cancel,
-                        &mut |event| active::display(event, &mut screen, &mut pending),
-                        &std::sync::Mutex::new(sdk::Queue::<String> {
-                            delivery: options.delivery,
-                            ..Default::default()
-                        }),
+                        &mut screen,
+                        editor.as_mut(),
                     )?;
-                    screen.footer.usage = usage(&db.load()?);
+                    let session = db.load()?;
+                    if p == "router"
+                        && let Some((_, actual)) = session.responders.last_key_value()
+                    {
+                        screen.line(
+                            Tone::Dim,
+                            &format!("Responder · {}/{}", actual.provider, actual.model),
+                        );
+                    }
+                    screen.footer.usage = usage(&session);
                 }
                 ":resume" => {
                     let selected = if let Some(n) = words.next() {
