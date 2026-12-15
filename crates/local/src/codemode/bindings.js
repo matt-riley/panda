@@ -32,7 +32,20 @@
     globalThis.tools = asyncMode ? globalThis.asyncTools : makeTools(false);
     globalThis.__flushTools = () => {
         if (!pending.length) return false;
-        const group = pending.splice(0,4);
+        let count = 0;
+        while (count < 4 && count < pending.length && pending[count].entry.name !== "classify") {
+            count++;
+        }
+        if (count <= 1) {
+            const {entry, args, resolve, reject} = pending.shift();
+            try {
+                resolve(decode(entry, invoke(entry.name, stringify(args))));
+            } catch (error) {
+                reject(error);
+            }
+            return true;
+        }
+        const group = pending.splice(0, count);
         const replies = parse(batch(stringify(group.map(({entry,args}) => [entry.name,args]))));
         group.forEach(({entry,resolve,reject},i) => {
             try {

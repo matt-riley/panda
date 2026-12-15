@@ -19,6 +19,25 @@ fn invoke(name: String, arguments: String) -> Result<String> {
     exchange(WorkerMessage::Invoke { name, args })
 }
 
+fn parse_batch(json: &str) -> Result<Vec<(String, Value)>> {
+    ensure!(
+        json.len() <= MAX_IMAGE_URL_BYTES + 1024,
+        "nested batch exceeds argument limit"
+    );
+    let requests: Vec<(String, Value)> = serde_json::from_str(json)?;
+    ensure!(
+        !requests.is_empty() && requests.len() <= 4,
+        "invalid nested batch size"
+    );
+    for (name, args) in &requests {
+        ensure!(
+            args.to_string().len() <= argument_limit(name),
+            "nested arguments exceed size limit (16 KiB for ordinary calls)"
+        );
+    }
+    Ok(requests)
+}
+
 fn exchange(message: WorkerMessage) -> Result<String> {
     send(&mut io::stdout().lock(), &message)?;
     let result: Result<String, String> = receive(&mut io::stdin().lock(), REPLY_FRAME)?;
@@ -183,13 +202,7 @@ fn evaluate(code: &str, catalog: &RawValue) -> Result<ScriptOutput> {
         ctx.globals().set(
             "__batch",
             Function::new(ctx.clone(), |ctx: Ctx<'_>, json: String| {
-                let result = (|| -> Result<String> {
-                    ensure!(
-                        json.len() <= MAX_IMAGE_URL_BYTES,
-                        "nested batch exceeds argument limit"
-                    );
-                    exchange(WorkerMessage::Batch(serde_json::from_str(&json)?))
-                })();
+                let result = parse_batch(&json).and_then(|req| exchange(WorkerMessage::Batch(req)));
                 result.map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
             })?,
         )?;
@@ -311,6 +324,114 @@ mod tests {
             let error = output.error.unwrap();
             assert!(error.contains(diagnostic), "{error}");
         }
+    }
+
+    #[test]
+    fn parse_batch_enforces_per_call_limits_and_allows_wrapper_overhead() {
+        // Near-limit classify call wrapped in a 1-element batch array exceeds MAX_IMAGE_URL_BYTES
+        // as a whole batch string, but the per-call argument is within MAX_IMAGE_URL_BYTES.
+        let payload = "a".repeat(MAX_IMAGE_URL_BYTES - 16);
+        let single_classify = serde_json::to_string(&json!([["classify", {"image": payload}]])).unwrap();
+        assert!(single_classify.len() > MAX_IMAGE_URL_BYTES);
+        let parsed = parse_batch(&single_classify).unwrap();
+        assert_eq!(parsed.len(), 1);
+
+        // Ordinary tool exceeding 16 KiB is rejected by per-call validation.
+        let big_ordinary = serde_json::to_string(&json!([["read", {"path": "x".repeat(ARG_BYTES)}]])).unwrap();
+        assert!(parse_batch(&big_ordinary).is_err());
+    }
+
+    #[test]
+    fn async_classify_calls_are_not_batched_together() {
+        let runtime = Runtime::new().unwrap();
+        let context = JsContext::full(&runtime).unwrap();
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let invoke_events = events.clone();
+        let batch_events = events.clone();
+        let emitted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let emit_buf = emitted.clone();
+
+        context.with(|ctx| {
+            let catalog = json!([
+                {"name": "classify", "description": "classify", "namespace": "models", "output": "json"},
+                {"name": "ls", "description": "ls", "namespace": "workspace", "output": "json"},
+            ]);
+            ctx.globals()
+                .set("__catalog", ctx.json_parse(catalog.to_string()).unwrap())
+                .unwrap();
+            ctx.globals().set("__asyncMode", true).unwrap();
+            ctx.globals()
+                .set(
+                    "__invoke",
+                    Function::new(ctx.clone(), move |name: String, _args: String| {
+                        invoke_events.borrow_mut().push(format!("invoke:{name}"));
+                        json!({"label": name}).to_string()
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            ctx.globals()
+                .set(
+                    "__batch",
+                    Function::new(ctx.clone(), move |raw: String| {
+                        let reqs: Vec<(String, Value)> = serde_json::from_str(&raw).unwrap();
+                        let names: Vec<_> = reqs.iter().map(|(n, _)| n.as_str()).collect();
+                        batch_events
+                            .borrow_mut()
+                            .push(format!("batch:{}", names.join(",")));
+                        let replies: Vec<Result<String, String>> = reqs
+                            .iter()
+                            .map(|(n, _)| Ok(json!({"ok": n}).to_string()))
+                            .collect();
+                        serde_json::to_string(&replies).unwrap()
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            ctx.globals()
+                .set(
+                    "__emit",
+                    Function::new(ctx.clone(), move |val: String, _console: bool| {
+                        emit_buf.borrow_mut().push(val);
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            ctx.globals()
+                .set("__load", Function::new(ctx.clone(), |_: String| String::new()).unwrap())
+                .unwrap();
+            ctx.globals()
+                .set("__store", Function::new(ctx.clone(), |_: String, _: Option<String>| ()).unwrap())
+                .unwrap();
+            ctx.globals()
+                .set("__image", Function::new(ctx.clone(), |_: String| ()).unwrap())
+                .unwrap();
+            ctx.eval::<(), _>(include_str!("bindings.js")).unwrap();
+
+            let code = r#"
+                const results = await Promise.all([
+                    tools.ls({}),
+                    tools.ls({}),
+                    tools.classify({image: "a"}),
+                    tools.classify({image: "b"}),
+                    tools.ls({}),
+                    tools.ls({}),
+                ]);
+                return results.length;
+            "#;
+            run_script(&ctx, code).unwrap();
+        });
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "batch:ls,ls",
+                "invoke:classify",
+                "invoke:classify",
+                "batch:ls,ls",
+            ]
+        );
+        assert_eq!(*emitted.borrow(), vec!["6"]);
     }
 
     proptest! {
