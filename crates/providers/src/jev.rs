@@ -18,6 +18,9 @@ static SHAPES: LazyLock<Regex> = LazyLock::new(|| {
 
 // The API bounds serialized state at 60,000 characters. Retain every typed item and
 // shrink only its text if an unusually large verification batch crosses that limit.
+const STATE_CAPS: [usize; 7] = [6000, 1500, 600, 240, 100, 40, 16];
+const STATE_CHAR_LIMIT: usize = 60_000;
+
 fn cap_strings(value: &mut Value, limit: usize) {
     match value {
         Value::String(s) => {
@@ -32,6 +35,87 @@ fn cap_strings(value: &mut Value, limit: usize) {
     }
 }
 
+fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        _ => 1,
+    }
+}
+
+fn json_str_char_len(s: &str) -> usize {
+    2 + s.chars().map(json_char_len).sum::<usize>()
+}
+
+fn number_char_len(n: &serde_json::Number) -> usize {
+    use std::fmt::Write;
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = write!(counter, "{n}");
+    counter.0
+}
+
+fn accumulate_state_lens(value: &Value, totals: &mut [usize; STATE_CAPS.len() + 1]) {
+    let add_all = |totals: &mut [usize; STATE_CAPS.len() + 1], n: usize| {
+        for t in totals.iter_mut() {
+            *t += n;
+        }
+    };
+    match value {
+        Value::Null => add_all(totals, 4),
+        Value::Bool(true) => add_all(totals, 4),
+        Value::Bool(false) => add_all(totals, 5),
+        Value::Number(n) => add_all(totals, number_char_len(n)),
+        Value::String(s) => {
+            add_all(totals, 2);
+            for (idx, c) in s.chars().enumerate() {
+                let len = json_char_len(c);
+                totals[0] += len;
+                for (i, &cap) in STATE_CAPS.iter().enumerate() {
+                    if idx < cap {
+                        totals[i + 1] += len;
+                    } else if idx == cap {
+                        totals[i + 1] += 1; // '…'
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            add_all(totals, 2 + items.len().saturating_sub(1));
+            for item in items {
+                accumulate_state_lens(item, totals);
+            }
+        }
+        Value::Object(items) => {
+            add_all(totals, 2 + items.len().saturating_sub(1));
+            for (k, v) in items {
+                add_all(totals, json_str_char_len(k) + 1);
+                accumulate_state_lens(v, totals);
+            }
+        }
+    }
+}
+
+fn cap_state(state: &mut Value) {
+    let mut totals = [0usize; STATE_CAPS.len() + 1];
+    accumulate_state_lens(state, &mut totals);
+    if totals[0] <= STATE_CHAR_LIMIT {
+        return;
+    }
+    let cap = STATE_CAPS
+        .iter()
+        .enumerate()
+        .find_map(|(i, &cap)| (totals[i + 1] <= STATE_CHAR_LIMIT).then_some(cap))
+        .unwrap_or(*STATE_CAPS.last().unwrap());
+    cap_strings(state, cap);
+}
+
 type Memo = Arc<Mutex<HashMap<[u8; 32], Value>>>;
 static SCOPES: LazyLock<Mutex<HashMap<String, Memo>>> = LazyLock::new(Default::default);
 pub struct Jev {
@@ -39,7 +123,6 @@ pub struct Jev {
     key: String,
     model: String,
     secrets: Vec<String>,
-    client: reqwest::Client,
     memo: Memo,
     stats: JudgeStats,
 }
@@ -60,15 +143,11 @@ impl Jev {
                 && url.fragment().is_none(),
             "invalid Jev base URL"
         );
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         Ok(Self {
             base: base.trim_end_matches('/').into(),
             key: key.trim().into(),
             model: model.into(),
             secrets,
-            client,
             memo: Default::default(),
             stats: Default::default(),
         })
@@ -103,12 +182,9 @@ impl Jev {
     fn request(&self, body: &Value, timeout: Duration, cancel: &Cancel) -> Result<Value> {
         ensure!(!self.key.is_empty(), "Jev is unconfigured");
         ensure!(!timeout.is_zero(), "Jev deadline elapsed");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(super::subscription::cancellable(cancel, async {
-            let response = self
-                .client
+        let client = crate::pool::direct()?;
+        crate::pool::runtime()?.block_on(super::subscription::cancellable(cancel, async {
+            let response = client
                 .post(format!("{}/systemone", self.base))
                 .bearer_auth(&self.key)
                 .timeout(timeout.min(Duration::from_secs(30)))
@@ -131,14 +207,21 @@ impl Judge for Jev {
         !self.key.is_empty()
     }
     fn mask(&self, text: &str) -> String {
-        let mut text = text.to_owned();
+        let mut owned: Option<String> = None;
         for literal in std::iter::once(&self.key)
             .chain(self.secrets.iter())
             .filter(|s| !s.is_empty())
         {
-            text = text.replace(literal, "<REDACTED>");
+            let current = owned.as_deref().unwrap_or(text);
+            if current.contains(literal.as_str()) {
+                owned = Some(current.replace(literal.as_str(), "<REDACTED>"));
+            }
         }
-        SHAPES.replace_all(&text, "<REDACTED>").into_owned()
+        let current = owned.as_deref().unwrap_or(text);
+        match SHAPES.replace_all(current, "<REDACTED>") {
+            std::borrow::Cow::Borrowed(_) => owned.unwrap_or_else(|| text.to_owned()),
+            std::borrow::Cow::Owned(replaced) => replaced,
+        }
     }
     fn bind(&mut self, scope: Option<String>) {
         if let Some(scope) = scope {
@@ -196,12 +279,7 @@ impl Judge for Jev {
         {
             cap_strings(text, 1500);
         }
-        for cap in [6000, 1500, 600, 240, 100, 40, 16] {
-            if q.state.to_string().chars().count() <= 60000 {
-                break;
-            }
-            cap_strings(&mut q.state, cap);
-        }
+        cap_state(&mut q.state);
         let mut questions = json!(q.questions);
         self.sanitize(&mut questions);
         let body = json!({"model":self.model,"state":q.state,"questions":questions});
@@ -278,5 +356,55 @@ impl Provider for NativeProvider {
     ) -> Result<(String, Vec<Call>)> {
         self.inner
             .reply_with_effort(system, history, tools, cancel, emit, effort)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_cap_state(state: &mut Value) {
+        for cap in STATE_CAPS {
+            if state.to_string().chars().count() <= STATE_CHAR_LIMIT {
+                break;
+            }
+            cap_strings(state, cap);
+        }
+    }
+
+    #[test]
+    fn cap_state_matches_iterative_serialization_across_thresholds() {
+        for (count, chunk) in [
+            (2, "short"),
+            (15, &"a\"b\\c\n\u{0001}é".repeat(1000)),
+            (80, &"x".repeat(2000)),
+            (500, &"y\t\"z".repeat(100)),
+        ] {
+            let items: Vec<Value> = (0..count)
+                .map(|i| json!({"id": i, "ok": i % 2 == 0, "none": null, "text": chunk}))
+                .collect();
+            let input = json!({"items": items});
+            let mut fast = input.clone();
+            let mut expected = input;
+            cap_state(&mut fast);
+            naive_cap_state(&mut expected);
+            assert_eq!(fast, expected);
+        }
+    }
+
+    #[test]
+    fn mask_redacts_matching_secrets_and_preserves_unmatched_text() {
+        let jev = Jev::new(
+            "http://127.0.0.1:9",
+            "top-secret-key",
+            "jev-test",
+            vec!["other-secret-123".into(), "unused-secret-456".into()],
+        )
+        .unwrap();
+        assert_eq!(jev.mask("plain safe text"), "plain safe text");
+        assert_eq!(
+            jev.mask("a top-secret-key and other-secret-123"),
+            "a <REDACTED> and <REDACTED>"
+        );
     }
 }
