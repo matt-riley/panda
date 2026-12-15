@@ -291,6 +291,10 @@ impl Screen {
     pub fn end_reply(&mut self) {
         self.current_reply = None;
     }
+    #[cfg(test)]
+    pub(crate) fn has_open_reply(&self) -> bool {
+        self.current_reply.is_some()
+    }
     pub fn finish_reply(&mut self, text: &str) {
         if let Some(scroll) = &mut self.scrollback {
             return scroll.finish(text);

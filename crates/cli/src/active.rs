@@ -182,24 +182,50 @@ pub fn run(
     screen: &mut Screen,
     editor: Option<&mut reedline::Reedline>,
 ) -> Result<()> {
+    run_turn(p, db, tools, (Some(input), delivery), cancel, screen, editor)
+}
+
+pub fn retry(
+    p: &mut (dyn Provider + Send),
+    db: &mut dyn panda_core::sdk::SessionHost,
+    tools: &(dyn Toolset + Sync),
+    delivery: Delivery,
+    cancel: &Cancel,
+    screen: &mut Screen,
+    editor: Option<&mut reedline::Reedline>,
+) -> Result<()> {
+    run_turn(p, db, tools, (None, delivery), cancel, screen, editor)
+}
+
+fn run_turn(
+    p: &mut (dyn Provider + Send),
+    db: &mut dyn panda_core::sdk::SessionHost,
+    tools: &(dyn Toolset + Sync),
+    (input, delivery): (Option<Message>, Delivery),
+    cancel: &Cancel,
+    screen: &mut Screen,
+    editor: Option<&mut reedline::Reedline>,
+) -> Result<()> {
     screen.retry = None;
     screen.end_reply();
     let mut pending = PendingTool::default();
     if let Some(scroll) = &mut screen.scrollback {
         scroll.reset();
-        if let Message::Images { urls, .. } = &input {
+        if let Some(Message::Images { urls, .. }) = &input {
             scroll.images(urls)?;
         }
     }
     if !screen.active {
-        let result = panda_core::sdk::SessionSdk { host: db }.prompt(
-            p,
-            tools,
-            input,
-            cancel,
-            &mut |e| display(e, screen, &mut pending),
-            &Mutex::new(Queue::<String>::default()),
-        );
+        let queue = Mutex::new(Queue::<String> {
+            delivery,
+            ..Queue::<String>::default()
+        });
+        let mut sdk = panda_core::sdk::SessionSdk { host: db };
+        let mut emit = |e| display(e, screen, &mut pending);
+        let result = match input {
+            Some(input) => sdk.prompt(p, tools, input, cancel, &mut emit, &queue),
+            None => sdk.retry(p, tools, cancel, &mut emit, &queue),
+        };
         if let Some(scroll) = &mut screen.scrollback {
             scroll.finish("");
         } else {
@@ -223,16 +249,14 @@ pub fn run(
     let result = std::thread::scope(|scope| {
         let queue = &queue;
         let worker = scope.spawn(move || {
-            panda_core::sdk::SessionSdk { host: db }.prompt(
-                p,
-                tools,
-                input,
-                cancel,
-                &mut |e| {
-                    let _ = tx.send(e);
-                },
-                queue,
-            )
+            let mut sdk = panda_core::sdk::SessionSdk { host: db };
+            let mut emit = |e| {
+                let _ = tx.send(e);
+            };
+            match input {
+                Some(input) => sdk.prompt(p, tools, input, cancel, &mut emit, queue),
+                None => sdk.retry(p, tools, cancel, &mut emit, queue),
+            }
         });
         let started = std::time::Instant::now();
         let mut last_frame = started;
@@ -610,6 +634,101 @@ mod delivery_tests {
                 .collect::<Vec<_>>();
             assert_eq!(interrupted, ["a", "b"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_clears_stale_reply_and_finishes_scrollback() -> Result<()> {
+        use serde_json::Value;
+
+        struct RetryOnce;
+        impl Provider for RetryOnce {
+            fn reply(
+                &mut self,
+                _: &str,
+                history: &[Message],
+                _: &[Value],
+                _: &Cancel,
+                emit: &mut Emit,
+            ) -> Result<(String, Vec<Call>)> {
+                assert!(matches!(history.last(), Some(Message::User(s)) if s == "hello"));
+                emit(Event::Text("retried answer".into()));
+                Ok(("retried answer".into(), vec![]))
+            }
+        }
+
+        struct FailAfterStream;
+        impl Provider for FailAfterStream {
+            fn reply(
+                &mut self,
+                _: &str,
+                _: &[Message],
+                _: &[Value],
+                _: &Cancel,
+                emit: &mut Emit,
+            ) -> Result<(String, Vec<Call>)> {
+                emit(Event::Text("partial".into()));
+                anyhow::bail!("network drop")
+            }
+        }
+
+        let coding = panda_coding::Coding {
+            workspace: panda_memory::Files(Default::default()),
+            skills: panda_memory::EmptySkills,
+        };
+
+        // 1. Verify retry clears stale retry indicator and closes any open partial reply.
+        let mut store = panda_memory::MemoryStore::default();
+        let mut session = store.load()?;
+        session.history.push(Message::User("hello".into()));
+        session.active = true;
+        store.save(&mut session)?;
+
+        let mut screen = Screen::open(false)?;
+        screen.active = true;
+        screen.stream("aborted partial");
+        assert!(screen.has_open_reply());
+        screen.active = false;
+        screen.retry = Some((1, std::time::Instant::now() + Duration::from_secs(5)));
+
+        retry(
+            &mut RetryOnce,
+            &mut store,
+            &coding,
+            Delivery::default(),
+            &Cancel::default(),
+            &mut screen,
+            None,
+        )?;
+        assert!(screen.retry.is_none());
+        assert!(!screen.has_open_reply());
+        assert!(matches!(
+            store.load()?.history.last(),
+            Some(Message::Assistant { text, .. }) if text == "retried answer"
+        ));
+
+        // 2. Verify retry flushes/finishes scrollback even when the retry errors mid-stream.
+        let mut store = panda_memory::MemoryStore::default();
+        let mut session = store.load()?;
+        session.history.push(Message::User("hello".into()));
+        session.active = true;
+        store.save(&mut session)?;
+
+        let mut screen = Screen::open(false)?;
+        screen.scrollback = Some(crate::scrollback::Scrollback::detect());
+        let err = retry(
+            &mut FailAfterStream,
+            &mut store,
+            &coding,
+            Delivery::default(),
+            &Cancel::default(),
+            &mut screen,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("network drop"));
+        assert!(!screen.scrollback.as_ref().unwrap().has_streamed());
+
         Ok(())
     }
 }
