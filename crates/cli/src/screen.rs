@@ -481,6 +481,15 @@ impl Screen {
         self.wrapped.lock().unwrap().invalidate();
         Ok(())
     }
+    pub fn clear_live(&mut self) {
+        self.live.clear();
+    }
+    fn page_size(&self, height: usize) -> usize {
+        let live = self.live.lines().take(3).count();
+        height
+            .saturating_sub(5 + self.input_rows.load(Ordering::Relaxed) + live)
+            .max(1)
+    }
     pub fn live_chunk(&mut self, chunk: &str) {
         self.live.push_str(&safe(chunk));
         if self.live.len() > 4096 {
@@ -695,9 +704,7 @@ impl Screen {
                 }
                 let (w, h) = Self::dimensions();
                 self.reflow(w);
-                let page = h
-                    .saturating_sub(5 + self.input_rows.load(Ordering::Relaxed))
-                    .max(1);
+                let page = self.page_size(h);
                 self.offset = if action == "page-up" {
                     self.offset
                         .saturating_add(page)
@@ -1031,5 +1038,21 @@ mod tests {
         assert!(rows[2].starts_with("insert  Plan"));
         assert!(rows[2].ends_with("deepseek/flash"));
         assert!(!plain.contains('\x1b'));
+    }
+
+    #[test]
+    fn clear_live_removes_pinned_output_and_page_size_accounts_for_live_rows() {
+        let mut screen = Screen::open(false).unwrap();
+        assert_eq!(screen.page_size(24), 18);
+
+        screen.live_chunk("line 1\nline 2\nline 3\nline 4");
+        // Live area is capped at 3 lines.
+        assert_eq!(screen.page_size(24), 15);
+        assert_eq!(screen.page_size(6), 1);
+        assert!(screen.body().contains("line 4"));
+
+        screen.clear_live();
+        assert_eq!(screen.page_size(24), 18);
+        assert!(!screen.body().contains("line 4"));
     }
 }
