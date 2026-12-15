@@ -74,8 +74,9 @@ const HELPERS: &[(&str, &str, &str)] = &[
     ),
 ];
 // A JSON-escaped byte can occupy six bytes in the outer protocol record.
-// Include the descriptions and declarations of the permitted workspace helpers.
-const REQUEST_FRAME: usize = 6 * SCRIPT_BYTES + 16 * 1024;
+// Include space for large MCP tool catalogs (up to 1024 tools with descriptions).
+const CATALOG_FRAME: usize = 8 * 1024 * 1024;
+const REQUEST_FRAME: usize = 6 * SCRIPT_BYTES + CATALOG_FRAME;
 const MAX_ERROR_CHARS: usize = 1024;
 const WORKER_FRAME: usize = 6 * storage::TOTAL_CHARS + 6 * MAX_ERROR_CHARS + 1024;
 const REPLY_FRAME: usize = MAX_IMAGE_URL_BYTES + 32 * 1024 * 1024 + 8192;
