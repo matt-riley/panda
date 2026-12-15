@@ -12,12 +12,10 @@ pub struct SelectedTools<'a> {
 }
 impl<'a> SelectedTools<'a> {
     pub fn new(inner: &'a (dyn Toolset + Sync), names: BTreeSet<String>) -> Result<Self> {
-        let catalog = inner.schemas(Mode::Code);
+        let catalog = inner.definitions(Mode::Code);
         for name in &names {
             anyhow::ensure!(
-                catalog
-                    .iter()
-                    .any(|s| s["function"]["name"].as_str() == Some(name.as_str())),
+                catalog.iter().any(|d| d.name() == name.as_str()),
                 "unknown tool {name:?}"
             );
         }
@@ -558,5 +556,57 @@ mod tests {
                 "{name} was dispatched"
             )
         }
+    }
+
+    #[test]
+    fn selected_tools_accepts_deferred_tools_and_tool_search_excludes_itself() {
+        let c = Coding {
+            workspace: Trap,
+            skills: Trap,
+        };
+        let exposure = Exposure::new(
+            &c,
+            BTreeSet::from(["read".to_owned()]),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let selected = SelectedTools::new(
+            &exposure,
+            BTreeSet::from(["read".to_owned(), "tool_search".to_owned()]),
+        )
+        .unwrap();
+        let defs: BTreeSet<String> = selected
+            .definitions(Mode::Code)
+            .into_iter()
+            .map(|d| d.name().to_owned())
+            .collect();
+        assert_eq!(
+            defs,
+            BTreeSet::from(["read".to_owned(), "tool_search".to_owned()])
+        );
+        assert!(
+            SelectedTools::new(&exposure, BTreeSet::from(["nonexistent".to_owned()])).is_err()
+        );
+
+        let all_deferred = Exposure::new(&c, BTreeSet::new(), BTreeSet::new())
+            .unwrap()
+            .with_deferred_policy(&|_| true);
+        let (output, _) = all_deferred
+            .run(
+                &Session::default(),
+                &Call {
+                    id: "search".into(),
+                    name: "tool_search".into(),
+                    args: json!({"query": "tool_search"}),
+                },
+                &Cancel::default(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(output.text, "[]");
+        assert_eq!(
+            output.details,
+            Some(ToolDetails::Discovery { tools: vec![] })
+        );
     }
 }
