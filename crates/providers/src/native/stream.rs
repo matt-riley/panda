@@ -163,7 +163,7 @@ impl Decoder {
                     .context("delta without content block")?;
                 match wire::string(d, "type")? {
                     "text_delta" => {
-                        let t = wire::string(d, "text")?;
+                        let t = d["text"].as_str().context("expected text delta")?;
                         self.text.push_str(t);
                         emit(Event::Text(t.into()));
                     }
@@ -173,7 +173,9 @@ impl Decoder {
                         emit(Event::Reasoning(t.into()));
                     }
                     "signature_delta" => {
-                        let sig = wire::string(d, "signature")?;
+                        let sig = d["signature"]
+                            .as_str()
+                            .context("expected signature delta")?;
                         append(&mut b.raw["signature"], sig);
                     }
                     "input_json_delta" => b
@@ -316,5 +318,37 @@ impl Decoder {
             });
         }
         Ok((self.text, self.calls, self.replay))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_allows_empty_text_and_signature_deltas() {
+        let mut decoder = Decoder::new(Family::Anthropic, 0, 1024);
+        let events = [
+            json!({"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-abc"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ];
+        for event in events {
+            decoder.push(event, &mut |_| {}).unwrap();
+        }
+        let (text, calls, replay) = decoder.finish(&mut |_| {}).unwrap();
+        assert_eq!(text, "hello");
+        assert!(calls.is_empty());
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0]["signature"], "sig-abc");
     }
 }
