@@ -963,7 +963,7 @@ fn drive_turn(
         let schemas = tools.schemas_for(&s);
         let previous = s.checkpoint_through();
         if !s.disable_auto_compaction
-            && !boundary_compacted
+            && !compacted
             && s.needs_compaction(&system, &schemas)
             && keep > previous
         {

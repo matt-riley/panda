@@ -472,6 +472,107 @@ fn large_tool_result_triggers_compaction_with_small_reported_usage() {
 }
 
 #[test]
+fn proactive_compaction_still_runs_in_later_rounds_after_pre_turn_compaction() {
+    struct BigLog;
+    impl Toolset for BigLog {
+        fn system(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        fn definitions(&self, _: Mode) -> Vec<ToolDefinition> {
+            vec![]
+        }
+        fn run(
+            &self,
+            _: &Session,
+            _: &Call,
+            _: &Cancel,
+            _: &mut Emit,
+        ) -> Result<(ToolOutput, StoreWrites)> {
+            Ok(("passing\n".repeat(800).into(), StoreWrites::default()))
+        }
+    }
+    #[derive(Default)]
+    struct CountingStore {
+        session: Session,
+        checkpoints: usize,
+    }
+    impl Store for CountingStore {
+        fn load(&self) -> Result<Session> {
+            Ok(self.session.clone())
+        }
+        fn save(&mut self, s: &mut Session) -> Result<()> {
+            self.session = s.clone();
+            Ok(())
+        }
+        fn save_checkpoint(&mut self, s: &mut Session) -> Result<()> {
+            self.checkpoints += 1;
+            self.save(s)
+        }
+    }
+    struct TwoCompactions {
+        called_tool: bool,
+        round1_compacted: bool,
+    }
+    impl Provider for TwoCompactions {
+        fn reply(
+            &mut self,
+            sys: &str,
+            h: &[Message],
+            schemas: &[Value],
+            cancel: &Cancel,
+            emit: &mut Emit,
+        ) -> Result<(String, Vec<Call>)> {
+            if sys.starts_with("Summarize") {
+                return Ok(("compacted summary".into(), vec![]));
+            }
+            if self.called_tool
+                && h.len() == 1
+                && h[0].summary_text().contains("compacted summary")
+            {
+                self.round1_compacted = true;
+                return Ok(("done".into(), vec![]));
+            }
+            if matches!(h.last(), Some(Message::User(_))) {
+                self.called_tool = true;
+                return Script.reply(sys, h, schemas, cancel, emit);
+            }
+            Ok(("uncompacted".into(), vec![]))
+        }
+    }
+    let mut db = CountingStore {
+        session: Session {
+            model_window: Some(1024),
+            keep_recent_tokens: Some(0),
+            history: vec![
+                Message::User("earlier".into()),
+                Message::Assistant {
+                    text: "old ".repeat(1200),
+                    calls: vec![],
+                },
+            ],
+            ..Default::default()
+        },
+        checkpoints: 0,
+    };
+    let mut provider = TwoCompactions {
+        called_tool: false,
+        round1_compacted: false,
+    };
+    turn(
+        &mut provider,
+        &mut db,
+        &BigLog,
+        "next".into(),
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(db.checkpoints, 2);
+    assert!(provider.round1_compacted);
+    assert_eq!(db.session.checkpoint.unwrap().through, 5);
+}
+
+#[test]
 fn concurrent_reads_complete_in_order_before_serial_mutations() -> Result<()> {
     use std::{
         sync::{
