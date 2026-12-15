@@ -390,7 +390,7 @@ fn transport_error(error: reqwest::Error) -> anyhow::Error {
     }
     error.without_url().into()
 }
-fn retry_after(value: &str) -> Option<std::time::Duration> {
+pub(crate) fn retry_after(value: &str) -> Option<std::time::Duration> {
     use std::time::{Duration, SystemTime};
     value
         .trim()
