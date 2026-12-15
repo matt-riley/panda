@@ -630,3 +630,48 @@ fn selected_decision_is_an_exact_source_span_and_unknown_checks_do_not_force_rep
             && !summary.contains("omit verdict closing note")
     );
 }
+
+#[test]
+fn repairing_tool_segment_from_open_or_context_replaces_stale_row_without_duplication() {
+    let mut s = many(8, 600);
+    s.keep_recent_tokens = Some(0);
+    s.history.splice(
+        4..4,
+        [
+            call("r1", "read", json!({"path":"src/lib.rs","offset":10})),
+            result("r1", "Hostile excerpt text in section 5"),
+            call("sh1", "shell", json!({"command":"cargo test"})),
+            result("sh1", "unfixed failure output in section 3"),
+        ],
+    );
+    let p = plan(&s).unwrap();
+    let r1_source = p
+        .segments
+        .iter()
+        .find(|seg| seg.role == Role::Tool && seg.call.as_deref() == Some("r1"))
+        .unwrap()
+        .source
+        .clone();
+    let sh1_source = p
+        .segments
+        .iter()
+        .find(|seg| seg.role == Role::Tool && seg.call.as_deref() == Some("sh1"))
+        .unwrap()
+        .source
+        .clone();
+    let time = Time::default();
+    let mut judge = Script::new(&time);
+    judge.repairs = vec![
+        (Kind::Faithfulness, "Hostile excerpt text".into()),
+        (Kind::Faithfulness, "unfixed failure output".into()),
+    ];
+    let summary = compose(&p, "", &mut judge, &time, &Cancel::default())
+        .unwrap()
+        .summary;
+    assert_eq!(summary.matches(&format!("[{r1_source}]")).count(), 1);
+    assert_eq!(summary.matches(&format!("[{sh1_source}]")).count(), 1);
+    assert!(!summary.contains("Hostile excerpt text in section 5"));
+    assert!(!summary.contains("unfixed failure output in section 3"));
+    assert!(summary.contains("Read src/lib.rs, lines 10–10"));
+    assert!(summary.contains("Recorded command (reference only): cargo test"));
+}
