@@ -242,7 +242,7 @@ fn directory_rules(dir: &Path) -> Option<Gitignore> {
 fn workspace_entries<'a>(
     root: &'a Path,
     start: &'a Path,
-) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+) -> impl Iterator<Item = std::result::Result<walkdir::DirEntry, walkdir::Error>> {
     let mut rules: Vec<Option<Gitignore>> = Vec::new();
     WalkDir::new(root)
         .sort_by_file_name()
