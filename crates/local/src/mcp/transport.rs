@@ -224,7 +224,7 @@ impl Connection {
                     .headers()
                     .get("content-type")
                     .and_then(|s| s.to_str().ok())
-                    .is_some_and(|s| s.split(';').next() == Some("text/event-stream"));
+                    .is_some_and(is_sse_content_type);
                 let mut bytes = Vec::new();
                 let mut event = String::new();
                 while let Some(chunk) = res.chunk().await.map_err(|_| Disconnected)? {
@@ -234,9 +234,12 @@ impl Connection {
                     );
                     bytes.extend_from_slice(&chunk);
                     if sse {
-                        while let Some(i) = bytes.iter().position(|b| *b == b'\n') {
-                            let line: Vec<u8> = bytes.drain(..=i).collect();
-                            let line = std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']);
+                        let mut pos = 0;
+                        while let Some(rel) = bytes[pos..].iter().position(|b| *b == b'\n') {
+                            let end = pos + rel;
+                            let line =
+                                std::str::from_utf8(&bytes[pos..end])?.trim_end_matches('\r');
+                            pos = end + 1;
                             if line.is_empty() && !event.is_empty() {
                                 let message = serde_json::from_str(&event)?;
                                 event.clear();
@@ -249,6 +252,9 @@ impl Connection {
                                 event.push_str(data.strip_prefix(' ').unwrap_or(data));
                                 event.push('\n');
                             }
+                        }
+                        if pos > 0 {
+                            bytes.drain(..pos);
                         }
                     }
                 }
@@ -293,6 +299,13 @@ impl Connection {
         }
     }
 }
+fn is_sse_content_type(header: &str) -> bool {
+    header
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 fn response(msg: &Value, id: u64, authenticated: bool) -> Result<Option<Value>> {
     ensure!(msg["jsonrpc"] == "2.0", "invalid MCP JSON-RPC version");
     if msg.get("method").is_some() || msg["id"].as_u64() != Some(id) {
@@ -325,6 +338,70 @@ fn response(msg: &Value, id: u64, authenticated: bool) -> Result<Option<Value>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    #[test]
+    fn sse_content_type_matches_rfc9110_case_and_whitespace() {
+        assert!(is_sse_content_type("text/event-stream"));
+        assert!(is_sse_content_type("Text/Event-Stream; charset=utf-8"));
+        assert!(is_sse_content_type("  TEXT/EVENT-STREAM ; charset=utf-8"));
+        assert!(is_sse_content_type("text/event-stream\t;charset=utf-8"));
+        assert!(!is_sse_content_type("application/json"));
+        assert!(!is_sse_content_type("text/event-stream-extra"));
+        assert!(!is_sse_content_type(""));
+    }
+
+    #[tokio::test]
+    async fn http_sse_parses_chunked_multiline_and_case_insensitive_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+
+            // Send response headers with mixed-case Content-Type and OWS around ';',
+            // followed by chunked SSE events split across writes and with CRLF endings.
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: Text/Event-Stream ; charset=utf-8\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+
+            let chunks = [
+                ": comment line\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n",
+                "event: message\r\ndata: {\"jsonrpc\":\"2.0\",",
+                "\"id\":7,\n",
+                "data: \"result\":{\"answer\":42}}\r\n\r\n",
+            ];
+            for chunk in chunks {
+                let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                socket.write_all(frame.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec: ServerSpec = serde_json::from_value(json!({
+            "url": format!("http://{addr}/mcp")
+        }))
+        .unwrap();
+        let mut conn = Connection::open(&spec, dir.path(), None, None).unwrap();
+        let result = conn
+            .exchange(
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}),
+                Some(7),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"answer": 42}));
+        server.await.unwrap();
+    }
 
     fn stdio_spec(script: &str) -> ServerSpec {
         serde_json::from_value(json!({
