@@ -4,13 +4,19 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use panda_core::ImagePosition;
 use std::{fs::File, io::Write};
 
+struct Entry {
+    url: String,
+    ext: &'static str,
+    bytes: Vec<u8>,
+}
+
 #[derive(Default)]
 pub(super) struct Selected {
-    urls: Vec<String>,
+    entries: Vec<Entry>,
     bytes: usize,
 }
 
-fn contents(url: &str) -> Result<(&str, Vec<u8>)> {
+fn contents(url: &str) -> Result<(&'static str, Vec<u8>)> {
     let (mime, data) = url
         .strip_prefix("data:")
         .and_then(|v| v.split_once(";base64,"))
@@ -20,22 +26,24 @@ fn contents(url: &str) -> Result<(&str, Vec<u8>)> {
         bytes.len() <= crate::files::MAX_IMAGE_BYTES,
         "image exceeds 8 MiB"
     );
-    ensure!(
-        panda_coding::image_mime_type(&bytes) == Some(mime),
-        "unsupported image or MIME mismatch"
-    );
-    Ok((mime, bytes))
+    let detected = panda_coding::image_mime_type(&bytes)
+        .filter(|&detected| detected == mime)
+        .context("unsupported image or MIME mismatch")?;
+    Ok((detected, bytes))
 }
 
 impl Selected {
     pub fn push(&mut self, url: String) -> Result<()> {
         ensure!(
-            self.bytes + url.len() <= MAX_IMAGE_URL_BYTES && self.urls.len() < MAX_CALLS,
+            self.bytes + url.len() <= MAX_IMAGE_URL_BYTES && self.entries.len() < MAX_CALLS,
             "Codemode image budget exceeded"
         );
-        contents(&url)?;
+        let (mime, bytes) = contents(&url)?;
+        let ext = mime
+            .strip_prefix("image/")
+            .context("unsupported image or MIME mismatch")?;
         self.bytes += url.len();
-        self.urls.push(url);
+        self.entries.push(Entry { url, ext, bytes });
         Ok(())
     }
 
@@ -47,24 +55,26 @@ impl Selected {
         preview: &super::Preview,
     ) -> Result<(Vec<String>, Vec<ImagePosition>)> {
         ensure!(
-            offsets.len() == self.urls.len(),
+            offsets.len() == self.entries.len(),
             "invalid image output positions"
         );
-        if self.urls.is_empty() {
+        if self.entries.is_empty() {
             return Ok((automatic, vec![]));
         }
-        let mut positions = Vec::new();
-        for (url, &offset) in self.urls.iter().zip(offsets) {
-            let (mime, bytes) = contents(url)?;
-            let ext = mime.strip_prefix("image/").unwrap();
+        let mut urls = Vec::with_capacity(self.entries.len());
+        let mut positions = Vec::with_capacity(self.entries.len());
+        for (entry, &offset) in self.entries.into_iter().zip(offsets) {
             let (label, _) =
-                crate::output_log::create_artifact(root, "codemode", ext, |f| f.write_all(&bytes))?;
+                crate::output_log::create_artifact(root, "codemode", entry.ext, |f| {
+                    f.write_all(&entry.bytes)
+                })?;
+            urls.push(entry.url);
             positions.push(ImagePosition {
                 offset: preview.offset(offset),
                 label,
             });
         }
-        Ok((self.urls, positions))
+        Ok((urls, positions))
     }
 }
 
@@ -85,6 +95,35 @@ mod tests {
                 .to_string()
                 .contains("budget")
         );
-        assert_eq!(selected.urls.len(), 1);
+        assert_eq!(selected.entries.len(), 1);
+    }
+
+    #[test]
+    fn finish_writes_cached_decoded_bytes_without_redecoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = File::open(dir.path()).unwrap();
+        let mut bytes = vec![0u8; 32];
+        bytes[..6].copy_from_slice(b"GIF89a");
+        let url = format!("data:image/gif;base64,{}", STANDARD.encode(&bytes));
+        let mut selected = Selected::default();
+        selected.push(url.clone()).unwrap();
+        assert_eq!(selected.entries[0].ext, "gif");
+        assert_eq!(selected.entries[0].bytes, bytes);
+
+        let preview = super::super::Preview {
+            text: "hello".into(),
+            omitted: None,
+        };
+        let (urls, positions) = selected
+            .finish(&root, vec!["unused".into()], &[5], &preview)
+            .unwrap();
+        assert_eq!(urls, vec![url]);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].offset, 5);
+        assert!(positions[0].label.ends_with(".gif"));
+        assert_eq!(
+            std::fs::read(dir.path().join(&positions[0].label)).unwrap(),
+            bytes
+        );
     }
 }
