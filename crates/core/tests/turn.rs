@@ -525,9 +525,7 @@ fn proactive_compaction_still_runs_in_later_rounds_after_pre_turn_compaction() {
             if sys.starts_with("Summarize") {
                 return Ok(("compacted summary".into(), vec![]));
             }
-            if self.called_tool
-                && h.len() == 1
-                && h[0].summary_text().contains("compacted summary")
+            if self.called_tool && h.len() == 1 && h[0].summary_text().contains("compacted summary")
             {
                 self.round1_compacted = true;
                 return Ok(("done".into(), vec![]));
