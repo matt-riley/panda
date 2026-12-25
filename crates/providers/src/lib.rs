@@ -579,10 +579,7 @@ mod tests {
         ];
 
         let chat = messages("sys", &history);
-        let roles: Vec<&str> = chat
-            .iter()
-            .map(|m| m["role"].as_str().unwrap())
-            .collect();
+        let roles: Vec<&str> = chat.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, vec!["system", "assistant", "tool", "tool", "user"]);
         assert_eq!(chat[2]["tool_call_id"], "c1");
         assert_eq!(chat[3]["tool_call_id"], "c2");
