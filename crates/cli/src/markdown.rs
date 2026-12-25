@@ -53,7 +53,9 @@ impl Reply {
         self.sanitized
             .push_str(&crate::safe(text).replace('\t', "    "));
         if !self.has_ref_def {
-            let from = self.sanitized.floor_char_boundary(prev_len.saturating_sub(1));
+            let from = self
+                .sanitized
+                .floor_char_boundary(prev_len.saturating_sub(1));
             if self.sanitized[from..].contains("]:") {
                 self.has_ref_def = true;
             }
@@ -205,7 +207,8 @@ fn is_plain_paragraph_start(line: &str) -> bool {
     };
     !matches!(
         first,
-        ' ' | '\t' | '-' | '*' | '+' | '>' | '|' | '#' | '~' | '`' | '<' | '[' | '_' | '=' | '0'..='9'
+        ' ' | '\t' | '-' | '*' | '+' | '>' | '|' | '#' | '~' | '`' | '<' | '[' | '_' | '=' | '0'
+            ..='9'
     )
 }
 
@@ -215,7 +218,8 @@ fn is_safe_tail(tail: &str) -> bool {
 }
 
 fn parse_fence(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.strip_prefix("   ")
+    let trimmed = line
+        .strip_prefix("   ")
         .or_else(|| line.strip_prefix("  "))
         .or_else(|| line.strip_prefix(' '))
         .unwrap_or(line);
