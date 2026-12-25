@@ -63,10 +63,7 @@ pub(super) async fn request(
             return Ok(None);
         }
         Err(tungstenite::Error::Http(r))
-            if matches!(
-                r.status().as_u16(),
-                408 | 429 | 500 | 502 | 503 | 504 | 529
-            ) =>
+            if matches!(r.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529) =>
         {
             let delay = r
                 .headers()
@@ -80,11 +77,14 @@ pub(super) async fn request(
             .into());
         }
         Err(tungstenite::Error::Http(r)) => bail!("WebSocket handshake failed ({})", r.status()),
-        Err(error) => return Err(ws_transport_error(error, "could not establish provider WebSocket")),
+        Err(error) => {
+            return Err(ws_transport_error(
+                error,
+                "could not establish provider WebSocket",
+            ));
+        }
     };
-    let fields = body
-        .as_object_mut()
-        .context("invalid Responses request")?;
+    let fields = body.as_object_mut().context("invalid Responses request")?;
     fields.remove("stream");
     fields.insert("type".into(), json!("response.create"));
     // A failed write may already have reached the provider.
@@ -222,7 +222,11 @@ mod tests {
                 let chunk = "a".repeat(1024 * 1024);
                 let frame = json!({"type":"response.output_text.delta","delta":chunk}).to_string();
                 for _ in 0..17 {
-                    if ws.send(tungstenite::Message::text(frame.clone())).await.is_err() {
+                    if ws
+                        .send(tungstenite::Message::text(frame.clone()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
