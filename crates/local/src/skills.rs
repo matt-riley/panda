@@ -21,23 +21,41 @@ struct Entry {
     disabled: bool,
 }
 
+const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
+
 fn entry(path: &Path) -> Result<Entry> {
     use std::io::{BufReader, Read};
     let file = crate::resources::open_resource(path)?.context("skill disappeared")?;
-    from_reader(path, BufReader::new(file.take(16 * 1024)))
+    from_reader(
+        path,
+        BufReader::new(file.take(MAX_FRONTMATTER_BYTES as u64)),
+    )
 }
+
+fn decode_prefix(bytes: &[u8]) -> Result<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(err) if err.error_len().is_none() && bytes.len() == MAX_FRONTMATTER_BYTES => {
+            // A multi-byte UTF-8 sequence was split at the 16 KiB read cap.
+            Ok(std::str::from_utf8(&bytes[..err.valid_up_to()])?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn from_reader(path: &Path, mut reader: impl std::io::BufRead) -> Result<Entry> {
-    let mut raw = String::new();
-    reader.read_line(&mut raw)?;
-    if raw.trim_end() == "---" {
+    let mut raw = Vec::new();
+    reader.read_until(b'\n', &mut raw)?;
+    let is_fence = |line: &[u8]| line.trim_ascii_end() == b"---";
+    if is_fence(&raw) {
         loop {
             let start = raw.len();
-            if reader.read_line(&mut raw)? == 0 || raw[start..].trim_end() == "---" {
+            if reader.read_until(b'\n', &mut raw)? == 0 || is_fence(&raw[start..]) {
                 break;
             }
         }
     }
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = decode_prefix(&raw)?.replace("\r\n", "\n");
     let metadata = if let Some(rest) = normalized.strip_prefix("---\n") {
         let end = rest
             .lines()
@@ -285,4 +303,56 @@ fn explicit_skill_uses_declared_name_and_returns_only_its_instructions() {
     let (found, text) = lib.named("review-docs").unwrap();
     assert_eq!(found, path.canonicalize().unwrap());
     assert!(text.contains("Read README"));
+}
+
+#[test]
+fn plain_skill_crossing_16kib_boundary_mid_utf8_character_is_discovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("unicode-skill");
+    std::fs::create_dir(&skill_dir).unwrap();
+    let path = skill_dir.join("SKILL.md");
+
+    // Place a 4-byte UTF-8 character ('🦀') so it straddles the 16 KiB boundary.
+    let mut content = "a".repeat(MAX_FRONTMATTER_BYTES - 1);
+    content.push('🦀');
+    content.push_str("\nRest of instructions.");
+    std::fs::write(&path, &content).unwrap();
+
+    let lib = Library::new(vec![dir.path().into()]);
+    assert!(lib.diagnostics().unwrap().is_empty());
+    let (found, body) = lib.named("unicode-skill").unwrap();
+    assert_eq!(found, path.canonicalize().unwrap());
+    assert_eq!(body, content);
+}
+
+#[test]
+fn unterminated_frontmatter_crossing_16kib_mid_utf8_reports_unterminated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    let prefix = "---\ndescription: ";
+    let mut content = String::from(prefix);
+    content.push_str(&"x".repeat(MAX_FRONTMATTER_BYTES - prefix.len() - 1));
+    content.push('é');
+    content.push_str("\n---\nbody");
+    std::fs::write(&path, &content).unwrap();
+    let path = path.canonicalize().unwrap();
+
+    let err = entry(&path).err().expect("should fail as unterminated");
+    assert!(
+        err.to_string().contains("unterminated skill frontmatter"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn invalid_utf8_before_truncation_boundary_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    std::fs::write(&path, [b'#', b' ', 0xff, b'\n']).unwrap();
+    let path = path.canonicalize().unwrap();
+    let err = entry(&path).err().expect("should fail on invalid UTF-8");
+    assert!(
+        err.to_string().contains("invalid utf-8"),
+        "unexpected error: {err:#}"
+    );
 }
