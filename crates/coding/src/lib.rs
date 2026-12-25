@@ -564,12 +564,8 @@ mod tests {
             workspace: Trap,
             skills: Trap,
         };
-        let exposure = Exposure::new(
-            &c,
-            BTreeSet::from(["read".to_owned()]),
-            BTreeSet::new(),
-        )
-        .unwrap();
+        let exposure =
+            Exposure::new(&c, BTreeSet::from(["read".to_owned()]), BTreeSet::new()).unwrap();
         let selected = SelectedTools::new(
             &exposure,
             BTreeSet::from(["read".to_owned(), "tool_search".to_owned()]),
@@ -584,9 +580,7 @@ mod tests {
             defs,
             BTreeSet::from(["read".to_owned(), "tool_search".to_owned()])
         );
-        assert!(
-            SelectedTools::new(&exposure, BTreeSet::from(["nonexistent".to_owned()])).is_err()
-        );
+        assert!(SelectedTools::new(&exposure, BTreeSet::from(["nonexistent".to_owned()])).is_err());
 
         let all_deferred = Exposure::new(&c, BTreeSet::new(), BTreeSet::new())
             .unwrap()
