@@ -65,9 +65,15 @@ pub fn context_info(session: &Session, system: &str, schemas: &[Value]) -> Value
         .iter()
         .filter_map(|d| d["estimatedTokens"].as_u64())
         .sum();
-    let window = session.model_window.unwrap_or(65536).min(300000);
+    let window = session
+        .model_window
+        .filter(|w| *w > 0)
+        .unwrap_or(65536)
+        .min(300_000);
+    let hard = policy.hard.clamp(0.01, 0.90);
+    let soft = policy.soft.clamp(0., hard);
     let used = session.estimated_tokens(system, schemas);
     json!({"estimatedTokens":used,"effectiveWindow":window,"usedPercent":100.0*used as f64/window.max(1) as f64,
-        "softPercent":policy.soft*100.0,"hardPercent":policy.hard*100.0,"cacheReadPercent":policy.cache_share*100.0,
+        "softPercent":soft*100.0,"hardPercent":hard*100.0,"cacheReadPercent":policy.cache_share*100.0,
         "cacheMinutes":policy.cache_age_secs/60,"cache":cache,"lastUsage":session.usage.last(),"promptSections":sections,"visibleToolCount":declarations.len(),"visibleToolTokens":tool_tokens,"visibleTools":declarations,"bytes":session.context_bytes(),"byteLimit":session.context_budget})
 }
