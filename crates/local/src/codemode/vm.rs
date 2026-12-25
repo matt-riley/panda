@@ -348,7 +348,10 @@ mod tests {
                 output: "json",
             })
             .collect();
-        let script = format!("return ALL_TOOLS.length; // {}", "s".repeat(SCRIPT_BYTES - 40));
+        let script = format!(
+            "return ALL_TOOLS.length; // {}",
+            "s".repeat(SCRIPT_BYTES - 40)
+        );
         assert!(script.len() <= SCRIPT_BYTES);
 
         let mut wire = Vec::new();
