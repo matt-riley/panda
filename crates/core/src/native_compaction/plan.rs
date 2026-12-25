@@ -62,6 +62,10 @@ impl Segment {
 
 /// Matches safe-compact's word, digit and punctuation estimator on the rendered text.
 pub fn tokens(text: &str) -> u64 {
+    token_tenths(text).div_ceil(10)
+}
+
+pub(super) fn token_tenths(text: &str) -> u64 {
     let mut tenths = 0u64;
     let mut letters = 0usize;
     for c in text.chars() {
@@ -81,7 +85,7 @@ pub fn tokens(text: &str) -> u64 {
             };
         }
     }
-    tenths.div_ceil(10)
+    tenths
 }
 
 pub fn visible(session: &Session, end: usize) -> Vec<Segment> {

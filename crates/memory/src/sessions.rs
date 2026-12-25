@@ -88,9 +88,12 @@ impl Record {
             .rev()
             .find_map(|id| self.checkpoints.get(id))
             .cloned();
-        if let Some(preference) = path.iter().rev().find_map(|id| self.preferences.get(id)) {
-            (s.model, s.reasoning) = preference.clone();
-        }
+        (s.model, s.reasoning) = path
+            .iter()
+            .rev()
+            .find_map(|id| self.preferences.get(id))
+            .cloned()
+            .unwrap_or((None, None));
         Ok((path.to_vec(), s, draft))
     }
 }
@@ -127,6 +130,7 @@ impl Store for MemoryStore {
         ensure!(record.session.revision == s.revision, "stale revision");
         s.revision += 1;
         record.session = s.clone();
+        record.archive();
         Ok(())
     }
 }
@@ -197,5 +201,117 @@ impl SessionHost for MemoryStore {
             std::mem::replace(&mut record.session, session),
         );
         Ok(draft)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assistant(text: &str) -> Message {
+        Message::Assistant {
+            text: text.into(),
+            calls: vec![],
+        }
+    }
+
+    fn model(name: &str) -> ModelId {
+        ModelId {
+            provider: "test".into(),
+            model: name.into(),
+        }
+    }
+
+    fn checkpoint(through: usize, summary: &str) -> Checkpoint {
+        Checkpoint {
+            recovery: None,
+            through,
+            summary: summary.into(),
+            files: None,
+        }
+    }
+
+    #[test]
+    fn save_archives_intermediate_checkpoints_across_turns() {
+        let mut store = MemoryStore::default();
+        let mut s = store.load().unwrap();
+
+        // Turn 1 with checkpoint 1.
+        s.history.push(Message::User("turn 1".into()));
+        s.history.push(assistant("reply 1"));
+        let cp1 = checkpoint(2, "after turn 1");
+        s.checkpoint = Some(cp1.clone());
+        store.save(&mut s).unwrap();
+
+        // Turn 2 overwrites session.checkpoint without calling entries() in between.
+        s.history.push(Message::User("turn 2".into()));
+        s.history.push(assistant("reply 2"));
+        let cp2 = checkpoint(4, "after turn 2");
+        s.checkpoint = Some(cp2.clone());
+        store.save(&mut s).unwrap();
+
+        let entries = store.entries().unwrap();
+        let turn1_reply = entries
+            .iter()
+            .find(|e| matches!(&e.message, Some(Message::Assistant { text, .. }) if text == "reply 1"))
+            .unwrap()
+            .id;
+        let turn2_reply = entries
+            .iter()
+            .find(|e| matches!(&e.message, Some(Message::Assistant { text, .. }) if text == "reply 2"))
+            .unwrap()
+            .id;
+
+        store.navigate_entry(turn1_reply).unwrap();
+        let at_turn1 = store.load().unwrap();
+        assert_eq!(at_turn1.history.len(), 2);
+        assert_eq!(at_turn1.checkpoint, Some(cp1));
+
+        store.navigate_entry(turn2_reply).unwrap();
+        let at_turn2 = store.load().unwrap();
+        assert_eq!(at_turn2.history.len(), 4);
+        assert_eq!(at_turn2.checkpoint, Some(cp2));
+    }
+
+    #[test]
+    fn destination_resets_model_and_reasoning_when_no_preference_on_path() {
+        let mut store = MemoryStore::default();
+        let mut s = store.load().unwrap();
+
+        // Turn 1 has no model/reasoning preference.
+        s.history.push(Message::User("turn 1".into()));
+        s.history.push(assistant("reply 1"));
+        store.save(&mut s).unwrap();
+
+        // Turn 2 sets model and reasoning preferences.
+        s.history.push(Message::User("turn 2".into()));
+        s.history.push(assistant("reply 2"));
+        s.model = Some(model("test-model"));
+        s.reasoning = Some("high".into());
+        store.save(&mut s).unwrap();
+
+        let entries = store.entries().unwrap();
+        let turn1_reply = entries
+            .iter()
+            .find(|e| matches!(&e.message, Some(Message::Assistant { text, .. }) if text == "reply 1"))
+            .unwrap()
+            .id;
+        let turn2_reply = entries
+            .iter()
+            .find(|e| matches!(&e.message, Some(Message::Assistant { text, .. }) if text == "reply 2"))
+            .unwrap()
+            .id;
+
+        // Navigating back to Turn 1 must reset model/reasoning to (None, None).
+        store.navigate_entry(turn1_reply).unwrap();
+        let at_turn1 = store.load().unwrap();
+        assert_eq!(at_turn1.model, None);
+        assert_eq!(at_turn1.reasoning, None);
+
+        // Navigating back to Turn 2 restores its preferences.
+        store.navigate_entry(turn2_reply).unwrap();
+        let at_turn2 = store.load().unwrap();
+        assert_eq!(at_turn2.model, Some(model("test-model")));
+        assert_eq!(at_turn2.reasoning.as_deref(), Some("high"));
     }
 }

@@ -3,6 +3,12 @@ use anyhow::Context;
 use panda_core::Part;
 use std::collections::HashMap;
 
+fn is_gemini_3(model: &str) -> bool {
+    model
+        .strip_prefix("models/")
+        .unwrap_or(model)
+        .starts_with("gemini-3")
+}
 fn text(f: Family, s: &str) -> Value {
     if f == Family::Anthropic {
         json!({"type":"text","text":s})
@@ -159,7 +165,7 @@ fn turns(api: &NativeApi, h: &[Message]) -> Result<Vec<Value>> {
                             .and_then(|b| b["signature"].as_str())
                         {
                             p["thoughtSignature"] = json!(signature);
-                        } else if i == 0 && api.api.model.starts_with("gemini-3") {
+                        } else if i == 0 && is_gemini_3(&api.api.model) {
                             // Imported or foreign tool calls have no Gemini thought signature.
                             p["thoughtSignature"] = json!("skip_thought_signature_validator");
                         }
@@ -287,12 +293,67 @@ pub(super) fn body(
             body["tools"] = json!([{"functionDeclarations":defs}]);
         }
         if let Some(e) = effort {
-            body["generationConfig"]["thinkingConfig"] = if api.api.model.starts_with("gemini-3") {
+            body["generationConfig"]["thinkingConfig"] = if is_gemini_3(&api.api.model) {
                 json!({"thinkingLevel":match e {"off"|"none"|"minimal"=>"minimal","low"=>"low","medium"=>"medium",_=>"high"},"includeThoughts":true})
             } else {
                 json!({"thinkingBudget":match e {"off"|"none"=>0,"low"|"minimal"=>1024,"medium"=>4096,_=>8192},"includeThoughts":true})
             };
         }
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gemini_api(model: &str) -> NativeApi {
+        NativeApi {
+            transport: Transport::Sse,
+            family: Family::Gemini,
+            provider: "google".into(),
+            api: Api {
+                endpoint: "https://generativelanguage.googleapis.com/v1beta".into(),
+                model: model.into(),
+                key: String::new(),
+            },
+            max_tokens: 4096,
+            images: true,
+        }
+    }
+
+    #[test]
+    fn gemini_3_model_prefix_sets_thought_signature_and_thinking_level() {
+        let history = [Message::Assistant {
+            text: String::new(),
+            calls: vec![Call {
+                id: "c1".into(),
+                name: "read".into(),
+                args: json!({"path":"a.rs"}),
+            }],
+        }];
+        for model in ["gemini-3-pro", "models/gemini-3-pro"] {
+            let api = gemini_api(model);
+            let req = body(&api, "sys", &history, &[], Some("medium")).unwrap();
+            assert_eq!(
+                req["contents"][0]["parts"][0]["thoughtSignature"],
+                "skip_thought_signature_validator"
+            );
+            assert_eq!(
+                req["generationConfig"]["thinkingConfig"],
+                json!({"thinkingLevel":"medium","includeThoughts":true})
+            );
+        }
+        let non_g3 = gemini_api("models/gemini-2.5-pro");
+        let req = body(&non_g3, "sys", &history, &[], Some("medium")).unwrap();
+        assert!(
+            req["contents"][0]["parts"][0]
+                .get("thoughtSignature")
+                .is_none()
+        );
+        assert_eq!(
+            req["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget":4096,"includeThoughts":true})
+        );
     }
 }

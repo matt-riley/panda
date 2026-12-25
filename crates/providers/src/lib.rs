@@ -154,14 +154,23 @@ impl Api {
         }
     }
 }
+fn is_skipped_chat_message(msg: &Message) -> bool {
+    matches!(
+        msg,
+        Message::Truncated(_)
+            | Message::CodemodeStore(_)
+            | Message::Replay(_)
+            | Message::Reasoning(_)
+            | Message::Bash { exclude: true, .. }
+    )
+}
 fn messages(system: &str, history: &[Message]) -> Vec<Value> {
     let mut out = vec![json!({"role":"system","content":system})];
     let mut thought = None;
     // Chat tool messages accept text. Finish every outstanding tool response
     // before sending its images in a multimodal user message.
     let mut image_parts = Vec::new();
-    let mut history = history.iter().peekable();
-    while let Some(msg) = history.next() {
+    for (i, msg) in history.iter().enumerate() {
         let message = match msg {
             Message::Truncated(_) | Message::CodemodeStore(_) | Message::Replay(_) => continue,
             Message::Bash {
@@ -239,7 +248,13 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
             }
         };
         out.push(message);
-        if !image_parts.is_empty() && !matches!(history.peek(), Some(Message::Result { .. })) {
+        let next_is_result = matches!(
+            history[i + 1..]
+                .iter()
+                .find(|m| !is_skipped_chat_message(m)),
+            Some(Message::Result { .. })
+        );
+        if !image_parts.is_empty() && !next_is_result {
             out.push(json!({"role":"user","content":std::mem::take(&mut image_parts)}));
         }
     }
@@ -390,7 +405,7 @@ fn transport_error(error: reqwest::Error) -> anyhow::Error {
     }
     error.without_url().into()
 }
-fn retry_after(value: &str) -> Option<std::time::Duration> {
+pub(crate) fn retry_after(value: &str) -> Option<std::time::Duration> {
     use std::time::{Duration, SystemTime};
     value
         .trim()
@@ -499,6 +514,82 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn chat_images_wait_past_skipped_messages_between_tool_results() {
+        let img1 = "data:image/png;base64,AAA";
+        let img2 = "data:image/png;base64,BBB";
+        let history = [
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![
+                    Call {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        args: json!({}),
+                    },
+                    Call {
+                        id: "c2".into(),
+                        name: "read".into(),
+                        args: json!({}),
+                    },
+                ],
+            },
+            Message::Result {
+                id: "c1".into(),
+                text: "first".into(),
+                images: vec![img1.into()],
+                details: None,
+                is_error: false,
+                nested_reads: vec![],
+                nested_writes: vec![],
+            },
+            Message::CodemodeStore(StoreWrites::default()),
+            Message::Truncated(LengthStop::default()),
+            Message::Replay(ProviderReplay {
+                provider: "p".into(),
+                model: "m".into(),
+                family: "f".into(),
+                blocks: vec![],
+            }),
+            Message::Reasoning("skip".into()),
+            Message::Bash {
+                command: "echo hi".into(),
+                outcome: panda_core::sdk::ShellOutcome {
+                    output: "hi".into(),
+                    exit_code: Some(0),
+                    cancelled: false,
+                    truncated: false,
+                    elapsed_ms: Some(0),
+                    full_output_path: None,
+                },
+                exclude: true,
+            },
+            Message::Result {
+                id: "c2".into(),
+                text: "second".into(),
+                images: vec![img2.into()],
+                details: None,
+                is_error: false,
+                nested_reads: vec![],
+                nested_writes: vec![],
+            },
+            Message::CodemodeStore(StoreWrites::default()),
+        ];
+
+        let chat = messages("sys", &history);
+        let roles: Vec<&str> = chat.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["system", "assistant", "tool", "tool", "user"]);
+        assert_eq!(chat[2]["tool_call_id"], "c1");
+        assert_eq!(chat[3]["tool_call_id"], "c2");
+        assert_eq!(
+            chat[4]["content"],
+            json!([
+                {"type":"image_url","image_url":{"url":img1}},
+                {"type":"image_url","image_url":{"url":img2}}
+            ])
+        );
     }
 }
 mod auth;

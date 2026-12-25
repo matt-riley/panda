@@ -74,35 +74,57 @@ pub(super) fn archive(conn: &Connection, id: i64, session: &Session) -> Result<i
         depth <= session.history.len(),
         "tree head exceeds active history"
     );
+    let mut appended = Vec::with_capacity(session.history.len() - depth);
     for (i, message) in session.history.iter().enumerate().skip(depth) {
         conn.execute(
             "INSERT INTO tree_nodes(session,parent,depth,message) VALUES(?,?,?,?)",
             params![id, tip, i + 1, serde_json::to_string(message)?],
         )?;
         tip = conn.last_insert_rowid();
+        appended.push(tip);
     }
     // Usage and compaction boundaries belong to a specific path. In particular,
     // a later summary from a sibling must never enter the next model request.
-    let mut stmt = conn.prepare(&(ANCESTORS.to_owned() + "SELECT n.id FROM path JOIN tree_nodes n USING(id) WHERE n.message != 'null' ORDER BY n.id"))?;
-    let path = stmt
-        .query_map([id, tip], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut path_cache: Option<Vec<i64>> = None;
+    let mut node_at = |conn: &Connection, current_tip: i64, index: usize| -> Result<Option<i64>> {
+        if let Some(rel) = index.checked_sub(depth) {
+            return Ok(appended.get(rel).copied());
+        }
+        let path = match &path_cache {
+            Some(path) => path,
+            None => {
+                let mut stmt = conn.prepare(&(ANCESTORS.to_owned() + "SELECT n.id FROM path JOIN tree_nodes n USING(id) WHERE n.message != 'null' ORDER BY n.id"))?;
+                let loaded = stmt
+                    .query_map([id, current_tip], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                path_cache.insert(loaded)
+            }
+        };
+        Ok(path.get(index).copied())
+    };
     let mut responder = conn.prepare_cached("INSERT INTO tree_models(node,responder) VALUES(?,?) ON CONFLICT(node) DO UPDATE SET responder=excluded.responder")?;
-    for (&index, model) in &session.responders {
-        if let Some(node) = path.get(index) {
+    for (&index, model) in session.responders.range(depth..) {
+        if let Some(node) = node_at(conn, tip, index)? {
             responder.execute(params![node, serde_json::to_string(model)?])?;
         }
     }
     // A node keeps the first preference recorded for it.
     let mut preference = conn.prepare_cached("INSERT INTO tree_models(node,preference) VALUES(?,?) ON CONFLICT(node) DO UPDATE SET preference=coalesce(tree_models.preference,excluded.preference)")?;
-    for (&through, selection) in &session.preferences {
-        if let Some(node) = through.checked_sub(1).and_then(|idx| path.get(idx)) {
+    for (&through, selection) in session.preferences.range(depth..) {
+        if let Some(idx) = through.checked_sub(1)
+            && let Some(node) = node_at(conn, tip, idx)?
+        {
             preference.execute(params![node, serde_json::to_string(selection)?])?;
         }
     }
-    let mut usage_stmt = conn.prepare_cached("UPDATE tree_nodes SET usage=? WHERE id=?")?;
-    for usage in &session.usage {
-        if let Some(node) = usage.through.checked_sub(1).and_then(|i| path.get(i)) {
+    let mut usage_stmt = conn.prepare_cached(
+        "UPDATE tree_nodes SET usage=?1 WHERE id=?2 AND (usage IS NULL OR usage != ?1)",
+    )?;
+    let usage_start = session.usage.partition_point(|u| u.through < depth);
+    for usage in &session.usage[usage_start..] {
+        if let Some(idx) = usage.through.checked_sub(1)
+            && let Some(node) = node_at(conn, tip, idx)?
+        {
             usage_stmt.execute(params![serde_json::to_string(usage)?, node])?;
         }
     }
@@ -149,13 +171,10 @@ pub(super) fn archive(conn: &Connection, id: i64, session: &Session) -> Result<i
         for attempt in session.attempts.iter().skip(archived) {
             let node = if attempt.through == session.history.len() {
                 tip
+            } else if let Some(idx) = attempt.through.checked_sub(1) {
+                node_at(conn, tip, idx)?.unwrap_or(tip)
             } else {
-                attempt
-                    .through
-                    .checked_sub(1)
-                    .and_then(|idx| path.get(idx))
-                    .copied()
-                    .unwrap_or(tip)
+                tip
             };
             conn.execute("INSERT INTO tree_models(node,attempts) VALUES(?1,json_array(json(?2))) ON CONFLICT(node) DO UPDATE SET attempts=json_insert(coalesce(attempts,'[]'),'$[#]',json(?2))",params![node,serde_json::to_string(attempt)?])?;
         }
@@ -681,5 +700,56 @@ mod tests {
         db.save(&mut s).unwrap();
         assert!(db.navigate(node).is_err());
         assert_eq!(db.load().unwrap().history, s.history);
+    }
+
+    #[test]
+    fn archive_only_upserts_new_responders_preferences_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Disk::open(dir.path(), dir.path(), None).unwrap();
+        let mut s = db.load().unwrap();
+        let push_turn = |s: &mut Session, i: usize| {
+            let model = panda_core::ModelId {
+                provider: "fixture".into(),
+                model: format!("m-{i}"),
+            };
+            s.model = Some(model.clone());
+            s.reasoning = Some("low".into());
+            s.history.push(Message::User(format!("prompt {i}")));
+            s.preferences
+                .insert(s.history.len(), (s.model.clone(), s.reasoning.clone()));
+            s.responders.insert(s.history.len(), model);
+            s.history.push(answer(&format!("reply {i}")));
+            s.usage.push(UsageRecord {
+                through: s.history.len(),
+                output: i as u64 + 1,
+                ..Default::default()
+            });
+        };
+
+        for i in 0..20 {
+            push_turn(&mut s, i);
+        }
+        db.save(&mut s).unwrap();
+        archive(&db.conn, db.id, &s).unwrap();
+
+        // Appending 1 new turn should only touch rows for the new turn, not the 20 prior turns.
+        push_turn(&mut s, 20);
+        db.save(&mut s).unwrap();
+        let before = db.conn.total_changes();
+        let tip = archive(&db.conn, db.id, &s).unwrap();
+        let delta = db.conn.total_changes() - before;
+        assert!(
+            delta <= 8,
+            "expected incremental archive writes (<= 8), got {delta}"
+        );
+
+        // Restoring from the tip preserves all 21 turns of responders, preferences, and usage.
+        let mut restored = Session::default();
+        restore_path(&db.conn, db.id, tip, &mut restored).unwrap();
+        assert_eq!(restored.history.len(), 42);
+        assert_eq!(restored.responders.len(), 21);
+        assert_eq!(restored.usage.len(), 21);
+        assert_eq!(restored.usage.last().unwrap().output, 21);
+        assert_eq!(restored.model.as_ref().unwrap().model, "m-20");
     }
 }

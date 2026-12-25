@@ -1,6 +1,6 @@
 use super::{
     judge::{Clock, Judge, Kind, Question, choice, clip, probability},
-    plan::{Plan, Role, Segment, tokens},
+    plan::{Plan, Role, Segment, token_tenths, tokens},
 };
 use crate::{Cancel, Checkpoint};
 use anyhow::{Result, ensure};
@@ -56,6 +56,20 @@ impl Entry {
     }
 }
 
+fn render_entry(out: &mut String, row: &Entry) {
+    out.push_str(&format!("[{}]\n", row.source));
+    for line in row.text.lines() {
+        // Quoting every line prevents embedded headings and role markers changing the section.
+        out.push_str("> ");
+        if row.from_user {
+            out.push_str(line);
+        } else {
+            out.push_str(&SPEAKER.replace(line, "$1[quoted speaker] $2:"));
+        }
+        out.push('\n');
+    }
+}
+
 fn render(entries: &[Entry]) -> String {
     let mut out = String::new();
     for (section, title) in SECTIONS.iter().enumerate() {
@@ -65,17 +79,7 @@ fn render(entries: &[Entry]) -> String {
         }
         out.push_str(&format!("## {title}\n"));
         for row in rows {
-            out.push_str(&format!("[{}]\n", row.source));
-            for line in row.text.lines() {
-                // Quoting every line prevents embedded headings and role markers changing the section.
-                out.push_str("> ");
-                if row.from_user {
-                    out.push_str(line);
-                } else {
-                    out.push_str(&SPEAKER.replace(line, "$1[quoted speaker] $2:"));
-                }
-                out.push('\n');
-            }
+            render_entry(&mut out, row);
         }
         out.push('\n');
     }
@@ -133,17 +137,57 @@ fn score(s: &Segment, next: Option<&Segment>, goal: &str) -> Question {
 }
 fn fit(entries: &mut Vec<Entry>, budget: u64) {
     // Retain pinned rules, decisions, repairs and unresolved failures even if the target is exceeded.
-    for section in [5, 7, 8, 6] {
-        while tokens(&render(entries)) > budget {
-            let Some(i) = entries
-                .iter()
-                .rposition(|e| !e.pinned && e.section == section)
-            else {
-                break;
-            };
-            entries.remove(i);
+    // Because every rendered header and entry line ends with '\n' (whitespace, resetting the letter
+    // counter and adding 0 tenths), total token_tenths is strictly additive across headers and rows.
+    let header_tenths: [u64; SECTIONS.len()] =
+        std::array::from_fn(|s| token_tenths(&format!("## {}\n", SECTIONS[s])));
+    let mut section_counts = [0usize; SECTIONS.len()];
+    let mut buf = String::new();
+    let mut entry_tenths = Vec::with_capacity(entries.len());
+    let mut total_tenths = 0u64;
+    for entry in entries.iter() {
+        if entry.section < SECTIONS.len() {
+            if section_counts[entry.section] == 0 {
+                total_tenths += header_tenths[entry.section];
+            }
+            section_counts[entry.section] += 1;
+            buf.clear();
+            render_entry(&mut buf, entry);
+            let t = token_tenths(&buf);
+            entry_tenths.push(t);
+            total_tenths += t;
+        } else {
+            entry_tenths.push(0);
         }
     }
+    if total_tenths.div_ceil(10) <= budget {
+        return;
+    }
+    let mut keep = vec![true; entries.len()];
+    for section in [5, 7, 8, 6] {
+        if total_tenths.div_ceil(10) <= budget {
+            break;
+        }
+        for i in (0..entries.len()).rev() {
+            if total_tenths.div_ceil(10) <= budget {
+                break;
+            }
+            if keep[i] && !entries[i].pinned && entries[i].section == section {
+                keep[i] = false;
+                total_tenths -= entry_tenths[i];
+                section_counts[section] -= 1;
+                if section_counts[section] == 0 {
+                    total_tenths -= header_tenths[section];
+                }
+            }
+        }
+    }
+    let mut idx = 0;
+    entries.retain(|_| {
+        let retained = keep[idx];
+        idx += 1;
+        retained
+    });
 }
 
 pub fn compose(
@@ -395,10 +439,14 @@ pub(super) fn compose_guided(
             6
         } else {
             rows.iter()
-                .find(|r| r.source == s.source && r.section == 4)
-                .map_or(5, |_| 4)
+                .find(|r| r.source == s.source && matches!(r.section, 3 | 4))
+                .map_or(5, |r| r.section)
         };
-        rows.retain(|r| r.source != s.source || r.section != section);
+        if s.role == Role::User {
+            rows.retain(|r| r.source != s.source || r.section != section);
+        } else {
+            rows.retain(|r| r.source != s.source);
+        }
         rows.push(Entry::new(
             section,
             s,
@@ -435,4 +483,146 @@ pub(super) fn rule_sources(summary: &str) -> Vec<String> {
         .map(String::from)
         .take(40)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit_reference(entries: &mut Vec<Entry>, budget: u64) {
+        for section in [5, 7, 8, 6] {
+            while tokens(&render(entries)) > budget {
+                let Some(i) = entries
+                    .iter()
+                    .rposition(|e| !e.pinned && e.section == section)
+                else {
+                    break;
+                };
+                entries.remove(i);
+            }
+        }
+    }
+
+    fn make_entries() -> Vec<Entry> {
+        vec![
+            Entry {
+                section: 0,
+                source: "0.0.User.aaa".into(),
+                text: "Overall goal: optimize handoff fitting".into(),
+                pinned: true,
+                from_user: true,
+            },
+            Entry {
+                section: 5,
+                source: "1.0.Assistant.bbb".into(),
+                text: "Context line 1\nUser: quoted speaker\n12345 漢字!".into(),
+                pinned: false,
+                from_user: false,
+            },
+            Entry {
+                section: 5,
+                source: "2.0.Assistant.ccc".into(),
+                text: "Pinned context entry".into(),
+                pinned: true,
+                from_user: false,
+            },
+            Entry {
+                section: 5,
+                source: "3.0.Assistant.ddd".into(),
+                text: "Droppable context tail with extra words and punctuation...".into(),
+                pinned: false,
+                from_user: false,
+            },
+            Entry {
+                section: 6,
+                source: "4.0.Tool.eee".into(),
+                text: "Read src/lib.rs, lines 1–40".into(),
+                pinned: false,
+                from_user: false,
+            },
+            Entry {
+                section: 7,
+                source: "previous checkpoint (quoted)".into(),
+                text: "Earlier summary line 1\nEarlier summary line 2".into(),
+                pinned: false,
+                from_user: false,
+            },
+            Entry {
+                section: 8,
+                source: "agent note (quoted)".into(),
+                text: "Note body".into(),
+                pinned: false,
+                from_user: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn fit_matches_reference_across_all_budgets() {
+        let base = make_entries();
+        let max_tokens = tokens(&render(&base));
+        for budget in 0..=max_tokens + 5 {
+            let mut fast = make_entries();
+            let mut reference = make_entries();
+            fit(&mut fast, budget);
+            fit_reference(&mut reference, budget);
+            assert_eq!(
+                render(&fast),
+                render(&reference),
+                "mismatch at budget={budget}"
+            );
+            assert_eq!(
+                fast.len(),
+                reference.len(),
+                "len mismatch at budget={budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_drops_section_header_budget_when_last_row_removed() {
+        let mut entries = vec![
+            Entry {
+                section: 0,
+                source: "0.0.User.aaa".into(),
+                text: "Goal".into(),
+                pinned: true,
+                from_user: true,
+            },
+            Entry {
+                section: 5,
+                source: "1.0.Assistant.bbb".into(),
+                text: "Only unpinned context entry".into(),
+                pinned: false,
+                from_user: false,
+            },
+            Entry {
+                section: 6,
+                source: "2.0.Tool.ccc".into(),
+                text: "Read a.rs, lines 1–5".into(),
+                pinned: false,
+                from_user: false,
+            },
+        ];
+        // Budget fits Goal + Pointers, but only if "## Context\n" header is also accounted for when section 5 empties.
+        let goal_and_pointer = render(&[
+            Entry {
+                section: 0,
+                source: "0.0.User.aaa".into(),
+                text: "Goal".into(),
+                pinned: true,
+                from_user: true,
+            },
+            Entry {
+                section: 6,
+                source: "2.0.Tool.ccc".into(),
+                text: "Read a.rs, lines 1–5".into(),
+                pinned: false,
+                from_user: false,
+            },
+        ]);
+        let budget = tokens(&goal_and_pointer);
+        fit(&mut entries, budget);
+        assert_eq!(render(&entries), goal_and_pointer);
+    }
 }

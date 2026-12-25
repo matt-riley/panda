@@ -117,7 +117,8 @@ impl Toolset for Exposure<'_> {
                 .definitions(session.mode)
                 .into_iter()
                 .filter(|d| {
-                    self.is_deferred(d.name())
+                    d.name() != "tool_search"
+                        && self.is_deferred(d.name())
                         && (d.name().to_lowercase().contains(&query)
                             || d.schema["function"]["description"]
                                 .as_str()
