@@ -515,7 +515,7 @@ fn automatic_compaction_runs_at_a_clean_boundary_and_preserves_completed_batch()
         ..Default::default()
     };
     memory.state.keep_recent_tokens = Some(0);
-    memory.state.model_window = Some(1000);
+    memory.state.model_window = Some(10_000);
     let before = memory.state.history.len();
     turn(
         &mut chat,
