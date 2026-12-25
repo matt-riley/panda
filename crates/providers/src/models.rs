@@ -39,7 +39,13 @@ pub fn catalogue(provider: &str, state: &Path, key: Option<&str>) -> Result<Cata
                     .header("x-goog-api-key", key.context("Gemini key required")?),
                 "openrouter" => client.get("https://openrouter.ai/api/v1/models"),
                 "openai-codex" => {
-                    let cred = auth::credential(state, auth::CODEX, &client).await?;
+                    let cred = auth::credential(
+                        state,
+                        auth::CODEX,
+                        &client,
+                        &panda_core::Cancel::default(),
+                    )
+                    .await?;
                     client
                         .get("https://chatgpt.com/backend-api/codex/models")
                         // Codex filters this catalogue by its client protocol version.

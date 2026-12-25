@@ -36,6 +36,7 @@ pub(super) enum Connection {
         input: ChildStdin,
         output: BufReader<ChildStdout>,
         line: Vec<u8>,
+        poisoned: bool,
     },
     Http {
         client: Client,
@@ -88,6 +89,7 @@ impl Connection {
                     input,
                     output,
                     line: Vec::new(),
+                    poisoned: false,
                 })
             }
             (None, Some(raw)) => {
@@ -114,12 +116,21 @@ impl Connection {
             _ => bail!("specify one MCP command or url"),
         }
     }
-    async fn write(input: &mut ChildStdin, body: &Value) -> Result<()> {
+    pub fn is_poisoned(&self) -> bool {
+        matches!(self, Self::Stdio { poisoned: true, .. })
+    }
+    async fn write(input: &mut ChildStdin, poisoned: &mut bool, body: &Value) -> Result<()> {
+        ensure!(!*poisoned, "MCP server disconnected");
         let mut line = serde_json::to_vec(body)?;
         ensure!(line.len() <= LIMIT, "MCP request too large");
         line.push(b'\n');
+        // Mark poisoned across the write+flush so dropping this future mid-write
+        // prevents subsequent frames (e.g. notifications/cancelled) from appending
+        // onto a partial JSON line.
+        *poisoned = true;
         input.write_all(&line).await?;
         input.flush().await?;
+        *poisoned = false;
         Ok(())
     }
     pub async fn exchange(&mut self, body: Value, id: Option<u64>) -> Result<Value> {
@@ -128,33 +139,44 @@ impl Connection {
                 input,
                 output,
                 line,
+                poisoned,
                 ..
             } => {
-                Self::write(input, &body).await?;
+                ensure!(!*poisoned, "MCP server disconnected");
+                Self::write(input, poisoned, &body).await?;
                 let Some(id) = id else { return Ok(Value::Null) };
                 loop {
                     loop {
                         let buf = output.fill_buf().await?;
-                        ensure!(!buf.is_empty(), "MCP server disconnected");
+                        if buf.is_empty() {
+                            line.clear();
+                            *poisoned = true;
+                            bail!("MCP server disconnected");
+                        }
                         let end = buf.iter().position(|b| *b == b'\n');
                         let n = end.map_or(buf.len(), |i| i + 1);
-                        ensure!(line.len() + n <= LIMIT, "MCP frame too large");
+                        if line.len() + n > LIMIT {
+                            line.clear();
+                            *poisoned = true;
+                            bail!("MCP frame too large");
+                        }
                         line.extend_from_slice(&buf[..n]);
                         output.consume(n);
                         if end.is_some() {
                             break;
                         }
                     }
-                    let message: Value =
-                        serde_json::from_slice(&*line).context("invalid MCP JSON-RPC frame")?;
+                    let parsed =
+                        serde_json::from_slice(&*line).context("invalid MCP JSON-RPC frame");
                     line.clear();
+                    let message: Value = parsed?;
                     if message.get("method").is_some() && message.get("id").is_some() {
                         let reply = if message["method"] == "ping" {
                             json!({"jsonrpc":"2.0","id":message["id"],"result":{}})
                         } else {
                             json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Unsupported client method"}})
                         };
-                        Self::write(input, &reply).await?;
+                        Self::write(input, poisoned, &reply).await?;
                     } else if let Some(payload) = response(&message, id, false)? {
                         return Ok(payload);
                     }
@@ -298,4 +320,99 @@ fn response(msg: &Value, id: u64, authenticated: bool) -> Result<Option<Value>> 
             .context("MCP response missing result")?
             .clone(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stdio_spec(script: &str) -> ServerSpec {
+        serde_json::from_value(json!({
+            "command": "/bin/sh",
+            "args": ["-c", script]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stdio_non_json_line_does_not_poison_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = stdio_spec(
+            r#"read line; printf 'stray log line\n'; read line; printf '{"jsonrpc":"2.0","id":2,"result":{"ok":true}}\n'"#,
+        );
+        let mut conn = Connection::open(&spec, dir.path(), None, None).unwrap();
+
+        let err = conn
+            .exchange(json!({"jsonrpc":"2.0","id":1,"method":"ping"}), Some(1))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid MCP JSON-RPC frame"),
+            "{err:#}"
+        );
+        assert!(!conn.is_poisoned());
+
+        let result = conn
+            .exchange(json!({"jsonrpc":"2.0","id":2,"method":"ping"}), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"ok": true}));
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_oversized_frame_poisons_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        // Emit > 4 MiB on one line, then a valid response on the next line.
+        let spec = stdio_spec(
+            r#"read line; dd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\0' 'a'; printf '\n{"jsonrpc":"2.0","id":2,"result":{"ok":true}}\n'; sleep 1"#,
+        );
+        let mut conn = Connection::open(&spec, dir.path(), None, None).unwrap();
+
+        let err = conn
+            .exchange(json!({"jsonrpc":"2.0","id":1,"method":"ping"}), Some(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("MCP frame too large"), "{err:#}");
+        assert!(conn.is_poisoned());
+
+        let err = conn
+            .exchange(json!({"jsonrpc":"2.0","id":2,"method":"ping"}), Some(2))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("MCP server disconnected"),
+            "{err:#}"
+        );
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_mid_write_cancel_poisons_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        // Child never reads stdin, so a large write fills the pipe buffer and stalls.
+        let spec = stdio_spec("sleep 10");
+        let mut conn = Connection::open(&spec, dir.path(), None, None).unwrap();
+
+        let big_payload = "x".repeat(2 * 1024 * 1024);
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"test","params":{"data":big_payload}});
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(50), conn.exchange(req, Some(1)))
+                .await
+                .is_err();
+        assert!(timed_out, "expected large write to stall and time out");
+        assert!(conn.is_poisoned());
+
+        let notice = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": "client cancelled"}
+        });
+        let err = conn.exchange(notice, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("MCP server disconnected"),
+            "{err:#}"
+        );
+        conn.close().await;
+    }
 }

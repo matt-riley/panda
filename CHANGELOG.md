@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.29](https://github.com/matt-riley/panda/compare/v0.1.28...v0.1.29) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** update rust crate walkdir to v3 ([#150](https://github.com/matt-riley/panda/issues/150)) ([229a5aa](https://github.com/matt-riley/panda/commit/229a5aa7682318146181d66d04381dbb48f1d9b1))
+
 ## [0.1.28](https://github.com/matt-riley/panda/compare/v0.1.27...v0.1.28) (2026-12-07)
 
 

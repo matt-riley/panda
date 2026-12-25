@@ -45,11 +45,22 @@ pub(super) fn migrate_labels(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Position {
     node: i64,
     depth: usize,
     before: usize,
+    preference: (Option<panda_core::ModelId>, Option<String>),
+}
+
+fn is_ancestor(parents: &HashMap<i64, i64>, mut current: i64, target: i64) -> bool {
+    while current != 0 {
+        if current == target {
+            return true;
+        }
+        current = parents.get(&current).copied().unwrap_or(0);
+    }
+    false
 }
 
 fn import(conn: &Connection, sid: i64, mut input: impl BufRead) -> Result<()> {
@@ -80,13 +91,14 @@ fn import(conn: &Connection, sid: i64, mut input: impl BufRead) -> Result<()> {
         params![sid, line.trim().trim_start_matches('\u{feff}')],
     )?;
     let mut entries = HashMap::new();
+    let mut parents = HashMap::new();
     let mut tip = Position::default();
     for (index, line) in input.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        tip = import_entry(conn, sid, &line, &mut entries)
+        tip = import_entry(conn, sid, &line, &mut entries, &mut parents)
             .with_context(|| format!("Pi session line {}", index + 2))?;
     }
     let mut state = Session::default();
@@ -101,6 +113,7 @@ fn import_entry(
     sid: i64,
     line: &str,
     entries: &mut HashMap<String, Position>,
+    parents: &mut HashMap<i64, i64>,
 ) -> Result<Position> {
     let e: Value = serde_json::from_str(line)?;
     let id = string(&e, "id")?;
@@ -112,28 +125,28 @@ fn import_entry(
     ensure!(kind != "session", "unexpected second header");
     let mut pos = match e.get("parentId").context("missing parentId")? {
         Value::Null => Position::default(),
-        Value::String(p) => *entries
+        Value::String(p) => entries
             .get(p)
+            .cloned()
             .with_context(|| format!("unknown parent {p}"))?,
         _ => anyhow::bail!("invalid parentId"),
     };
-    let ancestor = |key: &str| -> Result<Position> {
+    let parent_node = pos.node;
+    let ancestor = |key: &str| -> Result<(i64, usize, usize)> {
         let target = entries
             .get(string(&e, key)?)
             .with_context(|| format!("unknown {key}"))?;
-        let present: bool = conn.query_row(
-            &(tree::ANCESTORS.to_owned() + "SELECT EXISTS(SELECT 1 FROM path WHERE id=?3)"),
-            [sid, pos.node, target.node],
-            |r| r.get(0),
-        )?;
-        ensure!(present, "{key} is not on this branch");
-        Ok(*target)
+        ensure!(
+            is_ancestor(parents, pos.node, target.node),
+            "{key} is not on this branch"
+        );
+        Ok((target.node, target.before, target.depth))
     };
     let edit = if kind == "context_edit" {
-        let target = ancestor("targetId")?;
+        let (target_node, target_before, target_depth) = ancestor("targetId")?;
         let raw: String = conn.query_row(
             "SELECT raw FROM pi_records WHERE node=?",
-            [target.node],
+            [target_node],
             |r| r.get(0),
         )?;
         let mut source: Value = serde_json::from_str(&raw)?;
@@ -161,7 +174,11 @@ fn import_entry(
             }
             messages::project(&source)?
         };
-        Some((target, serde_json::to_string(&messages)?))
+        Some((
+            target_before,
+            target_depth,
+            serde_json::to_string(&messages)?,
+        ))
     } else {
         None
     };
@@ -170,7 +187,7 @@ fn import_entry(
         let through = if kept == id {
             pos.depth
         } else {
-            ancestor("firstKeptEntryId")?.before
+            ancestor("firstKeptEntryId")?.1
         };
         // Extension checkpoints may carry unrelated details. Their raw record is retained.
         let details = &e["details"];
@@ -230,42 +247,37 @@ fn import_entry(
         None
     };
     if matches!(kind, "model_change" | "thinking_level_change") || responder.is_some() {
-        let previous: Option<String> = conn.query_row(&(tree::ANCESTORS.to_owned()+"SELECT preference FROM path JOIN tree_models m ON m.node=path.id WHERE preference IS NOT NULL ORDER BY m.node DESC LIMIT 1"),[sid,pos.node],|r|r.get(0)).optional()?;
-        let mut preference: (Option<panda_core::ModelId>, Option<String>) = previous
-            .map(|raw| serde_json::from_str(&raw))
-            .transpose()?
-            .unwrap_or_default();
         match kind {
             "model_change" => {
                 if let Some((p, m)) = e["provider"].as_str().zip(e["modelId"].as_str()) {
-                    preference.0 = Some(panda_core::ModelId {
+                    pos.preference.0 = Some(panda_core::ModelId {
                         provider: p.into(),
                         model: m.into(),
                     });
                 }
             }
             "thinking_level_change" => {
-                preference.1 = e["thinkingLevel"]
+                pos.preference.1 = e["thinkingLevel"]
                     .as_str()
                     .filter(|v| *v != "off" && *v != "default")
                     .map(str::to_owned)
             }
-            _ if preference.0.is_none() => preference.0 = responder.clone(),
+            _ if pos.preference.0.is_none() => pos.preference.0 = responder.clone(),
             _ => {}
         }
         conn.execute(
             "INSERT INTO tree_models(node,preference,responder) VALUES(?,?,?)",
             params![
                 pos.node,
-                serde_json::to_string(&preference)?,
+                serde_json::to_string(&pos.preference)?,
                 responder.as_ref().map(serde_json::to_string).transpose()?
             ],
         )?;
     }
-    if let Some((target, replacement)) = edit {
+    if let Some((target_before, target_depth, replacement)) = edit {
         conn.execute(
             "INSERT INTO pi_context_edits VALUES (?,?,?,?)",
-            params![pos.node, target.before, target.depth, replacement],
+            params![pos.node, target_before, target_depth, replacement],
         )?;
     }
     if kind == "label"
@@ -277,7 +289,8 @@ fn import_entry(
             params![target.node, e["label"].as_str()],
         )?;
     }
-    entries.insert(id.to_owned(), pos);
+    parents.insert(pos.node, parent_node);
+    entries.insert(id.to_owned(), pos.clone());
     Ok(pos)
 }
 

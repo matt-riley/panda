@@ -134,7 +134,7 @@ impl Provider for NativeApi {
         effort: Option<&str>,
     ) -> Result<(String, Vec<Call>)> {
         cancel.check()?;
-        let body = if self.family == Family::Pi {
+        let mut body = if self.family == Family::Pi {
             pi::body(self, s, h, tools, effort)?
         } else {
             history::body(self, s, h, tools, effort)?
@@ -159,7 +159,7 @@ impl Provider for NativeApi {
         crate::pool::runtime()?.block_on(cancellable(cancel, async {
             if self.transport != Transport::Sse
                 && self.family.wire() == Family::Responses
-                && let Some(reply) = websocket::request(self, &body, cancel, emit).await?
+                && let Some(reply) = websocket::request(self, &mut body, cancel, emit).await?
             {
                 return Ok(reply);
             }
