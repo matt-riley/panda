@@ -72,6 +72,11 @@ impl Scrollback {
         self.streamed.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_streamed(&self) -> bool {
+        !self.streamed.is_empty()
+    }
+
     pub fn result(
         &mut self,
         text: &str,
