@@ -452,6 +452,19 @@ fn configure_context(
     }
     Ok(())
 }
+fn apply_model_selection(
+    host: &mut dyn panda_core::sdk::SessionHost,
+    model: ModelId,
+    selected_effort: Option<Option<String>>,
+    footer: &mut screen::Footer,
+) -> Result<()> {
+    panda_core::sdk::SessionSdk { host }.select_model(model, selected_effort.clone())?;
+    if let Some(effort) = selected_effort {
+        footer.effort = effort;
+    }
+    Ok(())
+}
+
 fn show(db: &Disk, screen: &mut Screen) -> Result<Mode> {
     if let Some(scroll) = &mut screen.scrollback {
         scroll.reset();
@@ -1824,12 +1837,14 @@ fn run(
                             selected_effort =
                                 Some((effort != "default").then(|| effort.to_owned()));
                         }
-                        panda_core::sdk::SessionSdk { host: &mut db }.select_model(
+                        apply_model_selection(
+                            &mut db,
                             ModelId {
                                 provider: id.into(),
                                 model: m.into(),
                             },
                             selected_effort,
+                            &mut screen.footer,
                         )?;
                         write_json_atomic(&state, &selected, &(id, m))?;
                         (p, model) = (id.into(), m.into());
@@ -2039,6 +2054,73 @@ mod editor_tests {
         let command = super::editor_command("'my editor' --wait", "draft".as_ref()).unwrap();
         assert_eq!(command.get_program(), "my editor");
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["--wait", "draft"]);
+    }
+
+    #[test]
+    fn model_selection_syncs_footer_effort_with_session_reasoning() {
+        use panda_core::{ModelId, Store};
+
+        let mut store = panda_memory::MemoryStore::default();
+        let mut footer = crate::screen::Footer::default();
+
+        super::apply_model_selection(
+            &mut store,
+            ModelId {
+                provider: "openai-api".into(),
+                model: "o3".into(),
+            },
+            Some(Some("high".into())),
+            &mut footer,
+        )
+        .unwrap();
+        assert_eq!(footer.effort.as_deref(), Some("high"));
+        assert_eq!(store.load().unwrap().reasoning.as_deref(), Some("high"));
+
+        // Omitting effort preserves the existing footer and session reasoning.
+        super::apply_model_selection(
+            &mut store,
+            ModelId {
+                provider: "openai-api".into(),
+                model: "gpt-4o".into(),
+            },
+            None,
+            &mut footer,
+        )
+        .unwrap();
+        assert_eq!(footer.effort.as_deref(), Some("high"));
+        assert_eq!(store.load().unwrap().reasoning.as_deref(), Some("high"));
+
+        // Explicit default clears both footer effort and session reasoning.
+        super::apply_model_selection(
+            &mut store,
+            ModelId {
+                provider: "openai-api".into(),
+                model: "o3".into(),
+            },
+            Some(None),
+            &mut footer,
+        )
+        .unwrap();
+        assert_eq!(footer.effort, None);
+        assert_eq!(store.load().unwrap().reasoning, None);
+
+        // Failed selection (active turn) does not mutate footer effort.
+        let mut session = store.load().unwrap();
+        session.active = true;
+        store.save(&mut session).unwrap();
+        assert!(
+            super::apply_model_selection(
+                &mut store,
+                ModelId {
+                    provider: "openai-api".into(),
+                    model: "o3".into(),
+                },
+                Some(Some("low".into())),
+                &mut footer,
+            )
+            .is_err()
+        );
+        assert_eq!(footer.effort, None);
     }
 }
 

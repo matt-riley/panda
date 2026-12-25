@@ -630,3 +630,68 @@ fn selected_decision_is_an_exact_source_span_and_unknown_checks_do_not_force_rep
             && !summary.contains("omit verdict closing note")
     );
 }
+
+#[test]
+fn model_window_zero_and_hard_threshold_are_normalized_consistently() {
+    let mut s = Session {
+        model_window: Some(0),
+        compaction_thresholds: Thresholds {
+            soft: 1.2,
+            hard: 0.0,
+            ..Default::default()
+        },
+        history: vec![Message::User("hello".into()), assistant("world")],
+        ..Default::default()
+    };
+    let info = context_info(&s, "sys", &[]);
+    assert_eq!(info["effectiveWindow"], 65536);
+    assert_eq!(info["hardPercent"], 1.0);
+    assert_eq!(info["softPercent"], 1.0);
+
+    s.compaction_thresholds.hard = 1.5;
+    let info = context_info(&s, "sys", &[]);
+    assert_eq!(info["hardPercent"], 90.0);
+    assert_eq!(info["softPercent"], 90.0);
+
+    // Without a compaction judge, model_window == Some(0) and hard == 0.0 must not
+    // spuriously trigger Hard pre-turn compaction on a tiny history.
+    struct NoJudgeProvider;
+    impl Provider for NoJudgeProvider {
+        fn reply(
+            &mut self,
+            sys: &str,
+            _: &[Message],
+            _: &[Value],
+            _: &Cancel,
+            _: &mut Emit,
+        ) -> Result<(String, Vec<Call>)> {
+            assert!(
+                !sys.starts_with("Summarize"),
+                "unexpected compaction triggered"
+            );
+            Ok(("ok".into(), vec![]))
+        }
+    }
+    let mut memory = Memory {
+        state: Session {
+            model_window: Some(0),
+            compaction_thresholds: Thresholds {
+                hard: 0.0,
+                ..Default::default()
+            },
+            history: vec![Message::User("short".into()), assistant("reply")],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    turn(
+        &mut NoJudgeProvider,
+        &mut memory,
+        &Batch(Default::default()),
+        "follow up".into(),
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(memory.checkpoints, 0);
+}

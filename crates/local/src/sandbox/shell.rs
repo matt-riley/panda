@@ -104,6 +104,25 @@ impl Capture {
     }
 }
 
+fn drain_buffered(
+    mut reader: impl Read,
+    buf: &mut [u8],
+    capture: &mut Capture,
+    root: &File,
+    emit: &mut Emit,
+) -> io::Result<()> {
+    loop {
+        match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => capture.append(&buf[..n], root, emit),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     mut proc: Command,
     root: &Path,
@@ -143,14 +162,7 @@ pub(super) fn run(
     // Include writes made just before exit. Only drain bytes already in the
     // kernel pipe; an inherited descriptor cannot keep this call alive.
     let remaining = rustix::io::ioctl_fionread(&reader)?;
-    let mut buffered = reader.take(remaining);
-    loop {
-        let n = buffered.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        capture.append(&buf[..n], &root, emit);
-    }
+    drain_buffered(reader.take(remaining), &mut buf, &mut capture, &root, emit)?;
     capture.finish(status, cancel.check().is_err(), started.elapsed())
 }
 
@@ -195,6 +207,57 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join(".panda"))?;
         assert!(create_log(&File::open(root.path())?, "shell", |_| Ok(())).is_err());
         assert_eq!(outside.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    struct ScriptedReader(VecDeque<io::Result<&'static [u8]>>);
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(out.len());
+                    out[..n].copy_from_slice(&chunk[..n]);
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+            }
+        }
+    }
+
+    #[test]
+    fn drain_buffered_retries_eintr_and_stops_on_would_block() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = File::open(dir.path())?;
+        let reader = ScriptedReader(VecDeque::from([
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(b"hello ".as_slice()),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(b"world".as_slice()),
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Ok(b"unreachable".as_slice()),
+        ]));
+        let mut capture = Capture::default();
+        let mut buf = [0; 64];
+        drain_buffered(reader, &mut buf, &mut capture, &root, &mut |_| {})?;
+        assert_eq!(capture.tail.make_contiguous(), b"hello world");
+        Ok(())
+    }
+
+    #[test]
+    fn drain_buffered_propagates_other_io_errors() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = File::open(dir.path())?;
+        let reader = ScriptedReader(VecDeque::from([
+            Ok(b"partial".as_slice()),
+            Err(io::Error::from(io::ErrorKind::Other)),
+        ]));
+        let mut capture = Capture::default();
+        let mut buf = [0; 64];
+        let err = drain_buffered(reader, &mut buf, &mut capture, &root, &mut |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(capture.tail.make_contiguous(), b"partial");
         Ok(())
     }
 }

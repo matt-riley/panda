@@ -215,6 +215,7 @@ fn run_turn(
     editor: Option<&mut reedline::Reedline>,
 ) -> Result<()> {
     screen.retry = None;
+    screen.clear_live();
     screen.end_reply();
     let mut pending = PendingTool::default();
     if let Some(scroll) = &mut screen.scrollback {
@@ -357,6 +358,7 @@ fn run_turn(
         for e in rx {
             display(e, screen, &mut pending);
         }
+        screen.clear_live();
         ui_result.and(done)
     });
     let mut q = queue.into_inner().unwrap();
@@ -737,6 +739,44 @@ mod delivery_tests {
         assert!(err.to_string().contains("network drop"));
         assert!(!screen.scrollback.as_ref().unwrap().has_streamed());
 
+        Ok(())
+    }
+
+    #[test]
+    fn run_clears_stale_live_output_on_start() -> Result<()> {
+        use serde_json::Value;
+        struct Noop;
+        impl Provider for Noop {
+            fn reply(
+                &mut self,
+                _: &str,
+                _: &[Message],
+                _: &[Value],
+                _: &Cancel,
+                _: &mut Emit,
+            ) -> Result<(String, Vec<Call>)> {
+                Ok(("ok".into(), vec![]))
+            }
+        }
+        let coding = panda_coding::Coding {
+            workspace: panda_memory::Files(Default::default()),
+            skills: panda_memory::EmptySkills,
+        };
+        let mut store = panda_memory::MemoryStore::default();
+        let mut screen = Screen::open(false)?;
+        screen.live_chunk("stale cancelled tool output");
+        assert!(screen.body().contains("stale cancelled tool output"));
+
+        run(
+            &mut Noop,
+            &mut store,
+            &coding,
+            (Message::User("hi".into()), Delivery::default()),
+            &Cancel::default(),
+            &mut screen,
+            None,
+        )?;
+        assert!(!screen.body().contains("stale cancelled tool output"));
         Ok(())
     }
 }
