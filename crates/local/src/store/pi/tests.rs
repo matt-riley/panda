@@ -255,17 +255,28 @@ fn import_tracks_branch_preferences_and_rejects_foreign_context_edit_in_memory()
     // Active tip is branch B.
     let state_b = db.load()?;
     assert_eq!(
-        state_b.model.as_ref().map(|m| (m.provider.as_str(), m.model.as_str())),
+        state_b
+            .model
+            .as_ref()
+            .map(|m| (m.provider.as_str(), m.model.as_str())),
         Some(("anthropic", "claude-a"))
     );
     assert_eq!(state_b.reasoning.as_deref(), Some("high"));
 
     // Navigate to branch A.
-    let node_a = db.tree()?.into_iter().find(|e| e.text == "answer-a").unwrap().id;
+    let node_a = db
+        .tree()?
+        .into_iter()
+        .find(|e| e.text == "answer-a")
+        .unwrap()
+        .id;
     db.navigate(node_a)?;
     let state_a = db.load()?;
     assert_eq!(
-        state_a.model.as_ref().map(|m| (m.provider.as_str(), m.model.as_str())),
+        state_a
+            .model
+            .as_ref()
+            .map(|m| (m.provider.as_str(), m.model.as_str())),
         Some(("openai", "gpt-a"))
     );
     assert_eq!(state_a.reasoning, None);

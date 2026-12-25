@@ -174,7 +174,11 @@ fn import_entry(
             }
             messages::project(&source)?
         };
-        Some((target_before, target_depth, serde_json::to_string(&messages)?))
+        Some((
+            target_before,
+            target_depth,
+            serde_json::to_string(&messages)?,
+        ))
     } else {
         None
     };
