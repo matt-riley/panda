@@ -74,12 +74,7 @@ impl Disk {
         Ok(bytes.map(String::from_utf8).transpose()?)
     }
 }
-pub(super) fn seed_fork(
-    tx: &Transaction,
-    id: i64,
-    mut seed: Session,
-    bytes: &[u8],
-) -> Result<()> {
+pub(super) fn seed_fork(tx: &Transaction, id: i64, mut seed: Session, bytes: &[u8]) -> Result<()> {
     save_bytes(tx, id, &mut seed, bytes)?;
     save_snapshot(tx, id, &mut seed)
 }
@@ -227,9 +222,6 @@ mod tests {
 
         assert!(disk.save_checkpoint(&mut stale).is_err());
         assert_eq!(stale.revision, prior_revision);
-        assert_eq!(
-            stale.checkpoint.as_ref().unwrap().recovery,
-            prior_pointer
-        );
+        assert_eq!(stale.checkpoint.as_ref().unwrap().recovery, prior_pointer);
     }
 }
