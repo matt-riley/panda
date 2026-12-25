@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.1.30](https://github.com/matt-riley/panda/compare/v0.1.29...v0.1.30) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cli:** clear live tool output on turn finish and adjust page size ([#123](https://github.com/matt-riley/panda/issues/123)) ([b972e33](https://github.com/matt-riley/panda/commit/b972e33c633068f0c23cd76cc2dbee9cf3c2b2dd))
+* **cli:** expand tabs in tool previews, live output, and steering drafts ([#129](https://github.com/matt-riley/panda/issues/129)) ([20a0888](https://github.com/matt-riley/panda/commit/20a088829b39dd6e6b4b0f24787ea2867242a9f7))
+* **cli:** run :retry through active turn loop ([#119](https://github.com/matt-riley/panda/issues/119)) ([9d2dc90](https://github.com/matt-riley/panda/commit/9d2dc90859c04a1185784adcb8b1b93667a96765))
+* **cli:** sync footer effort when :model or :cycle changes reasoning ([#131](https://github.com/matt-riley/panda/issues/131)) ([93a1911](https://github.com/matt-riley/panda/commit/93a1911b7fd2462370721a8031688b789e59b09c))
+* **codemode:** avoid batching classify calls and enforce per-call batch limits ([#127](https://github.com/matt-riley/panda/issues/127)) ([48a2d2b](https://github.com/matt-riley/panda/commit/48a2d2b633a7ac4455ba64b266b3497f70c433d7))
+* **codemode:** preserve output item limit error and accommodate large MCP catalogs ([#132](https://github.com/matt-riley/panda/issues/132)) ([bfaaab3](https://github.com/matt-riley/panda/commit/bfaaab34a7d6cf26dcfab2dbdafaf1d46c4d0025))
+* **coding:** validate SelectedTools against definitions and exclude tool_search from self-search ([#122](https://github.com/matt-riley/panda/issues/122)) ([ae561fa](https://github.com/matt-riley/panda/commit/ae561faa544aff07efe9710883099f20c753d192))
+* **core:** cap default retry backoff at 60s ([#120](https://github.com/matt-riley/panda/issues/120)) ([0f77e4b](https://github.com/matt-riley/panda/commit/0f77e4b67a672c51295823f4d9dbcc0481041d3d))
+* **core:** guard proactive compaction with !compacted ([#117](https://github.com/matt-riley/panda/issues/117)) ([3dcceeb](https://github.com/matt-riley/panda/commit/3dcceebf5c001d78805fe2240cbb31ea4dfecb8e))
+* **core:** normalize model_window == Some(0) and clamp compaction thresholds ([#126](https://github.com/matt-riley/panda/issues/126)) ([6dfa0b6](https://github.com/matt-riley/panda/commit/6dfa0b6a28e480a1931a7ccb199557dc18ccfa93))
+* **core:** replace stale non-user handoff rows cleanly on repair ([#130](https://github.com/matt-riley/panda/issues/130)) ([07cf14b](https://github.com/matt-riley/panda/commit/07cf14b5e6fb8b4ef51fd6b1f996a70df2039009))
+* **local:** avoid UTF-8 split errors at 16 KiB skill header cap ([#134](https://github.com/matt-riley/panda/issues/134)) ([0f85903](https://github.com/matt-riley/panda/commit/0f85903121a3d9d8bf61f1e20e0d386796b3abbb))
+* **local:** handle EINTR and WouldBlock in shell post-exit pipe drain ([#128](https://github.com/matt-riley/panda/issues/128)) ([eb04cb4](https://github.com/matt-riley/panda/commit/eb04cb407d4deede7ed9739e2722dede089e7b50))
+* **local:** harden files::mutate and files::read against path/symlink/FIFO escapes ([#124](https://github.com/matt-riley/panda/issues/124)) ([9e3965c](https://github.com/matt-riley/panda/commit/9e3965cacf4960f27ebbbbd9454539e6a612a711))
+* **local:** set SQLite busy_timeout in store open_database ([#114](https://github.com/matt-riley/panda/issues/114)) ([f44cbdc](https://github.com/matt-riley/panda/commit/f44cbdcdf1ceb2e49428e0236686222cf26b7d5d))
+* **local:** update in-memory workspace in Disk::continue_here ([#115](https://github.com/matt-riley/panda/issues/115)) ([0641438](https://github.com/matt-riley/panda/commit/06414382590b5243fbd0f38370874e73425495a2))
+* **mcp:** handle stdio framing errors and mid-write cancellation cleanly ([#116](https://github.com/matt-riley/panda/issues/116)) ([e1a6d74](https://github.com/matt-riley/panda/commit/e1a6d74e209dba0077d1c13846767b43a6478789))
+* **mcp:** linear-time HTTP SSE line scanning and RFC 9110 Content-Type check ([#121](https://github.com/matt-riley/panda/issues/121)) ([5375c16](https://github.com/matt-riley/panda/commit/5375c16192e6bd44d283e386a51f4f7b6a1588e4))
+* **memory:** archive checkpoints on save and reset missing path preferences ([#141](https://github.com/matt-riley/panda/issues/141)) ([3fdefdf](https://github.com/matt-riley/panda/commit/3fdefdf844e7dadeec14ca284e7bcf90d65815b7))
+* **providers:** allow empty string text_delta and signature_delta in Anthropic stream ([#137](https://github.com/matt-riley/panda/issues/137)) ([b1f078a](https://github.com/matt-riley/panda/commit/b1f078adb458a98c8145b69f5999286eb10579d7))
+* **providers:** avoid aborting in-flight OAuth refresh on cancel and set busy_timeout ([#125](https://github.com/matt-riley/panda/issues/125)) ([e998fb4](https://github.com/matt-riley/panda/commit/e998fb4170e19e746b6c9d0408c5f29194dfb3b3))
+* **providers:** enforce WebSocket response size limit, map transient errors, and avoid cloning body ([#140](https://github.com/matt-riley/panda/issues/140)) ([ad7cc54](https://github.com/matt-riley/panda/commit/ad7cc541e6b9816edeaf5e32172059fce149c817))
+* **providers:** look ahead past skipped messages before flushing chat tool images ([#118](https://github.com/matt-riley/panda/issues/118)) ([8c71be8](https://github.com/matt-riley/panda/commit/8c71be83bbe8f6141dedf1753a1fcb6664d3b4e5))
+* **providers:** reuse pooled runtime/client in Jev and avoid redundant allocations ([#133](https://github.com/matt-riley/panda/issues/133)) ([32303b2](https://github.com/matt-riley/panda/commit/32303b2a8cfae9c078193ce3d7e4a7f0477a5ad2))
+* **providers:** strip optional models/ prefix before checking gemini-3 in native history ([#143](https://github.com/matt-riley/panda/issues/143)) ([e9eadaa](https://github.com/matt-riley/panda/commit/e9eadaa322ff0c0e882a393e24f7fbe280e3f865))
+
+
+### Performance Improvements
+
+* **cli:** cache markdown reply rows incrementally and preserve wrapped cache ([#142](https://github.com/matt-riley/panda/issues/142)) ([3880549](https://github.com/matt-riley/panda/commit/3880549d37f19b72db905ebc7b900c1cf722145a))
+* **codemode:** decode selected base64 images once ([#136](https://github.com/matt-riley/panda/issues/136)) ([33bd1f0](https://github.com/matt-riley/panda/commit/33bd1f05349c919a92f6b9b94aae1c30676b5687))
+* **core:** make handoff fit() linear using additive token tenths ([#135](https://github.com/matt-riley/panda/issues/135)) ([815ac1e](https://github.com/matt-riley/panda/commit/815ac1e7b2dd6c24bdbadb43ae0185344acbe438))
+* **core:** use zero-alloc json_len in compact_through and resolved tail in estimate_tokens ([#139](https://github.com/matt-riley/panda/issues/139)) ([ffaf2bb](https://github.com/matt-riley/panda/commit/ffaf2bbe416aaf5db88c2e584d016636b6cb1ced))
+* **local:** avoid deep-cloning Session in commit_with_transcript and seed_fork ([#146](https://github.com/matt-riley/panda/issues/146)) ([faebf4f](https://github.com/matt-riley/panda/commit/faebf4f1e61f807ead89e68b5bfde239a3a575d2))
+* **local:** eliminate recursive ANCESTORS CTE queries during import_pi ([#138](https://github.com/matt-riley/panda/issues/138)) ([2d5cce4](https://github.com/matt-riley/panda/commit/2d5cce4f0c030c185ce3c5cdb02098c53967e0f9))
+* **local:** make tree::archive responder/preference/usage upserts incremental ([#144](https://github.com/matt-riley/panda/issues/144)) ([b818a23](https://github.com/matt-riley/panda/commit/b818a230af563d5654b3d788cc7e16d0f3d0317c))
+* **providers:** reuse Stream::partial buffer and pooled runtime/client in inference ([#145](https://github.com/matt-riley/panda/issues/145)) ([36431c2](https://github.com/matt-riley/panda/commit/36431c2356e8ec95cd9c85b3b5a777b0d53fb3c1))
+
 ## [0.1.29](https://github.com/matt-riley/panda/compare/v0.1.28...v0.1.29) (2026-12-24)
 
 
