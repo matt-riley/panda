@@ -331,13 +331,15 @@ mod tests {
         // Near-limit classify call wrapped in a 1-element batch array exceeds MAX_IMAGE_URL_BYTES
         // as a whole batch string, but the per-call argument is within MAX_IMAGE_URL_BYTES.
         let payload = "a".repeat(MAX_IMAGE_URL_BYTES - 16);
-        let single_classify = serde_json::to_string(&json!([["classify", {"image": payload}]])).unwrap();
+        let single_classify =
+            serde_json::to_string(&json!([["classify", {"image": payload}]])).unwrap();
         assert!(single_classify.len() > MAX_IMAGE_URL_BYTES);
         let parsed = parse_batch(&single_classify).unwrap();
         assert_eq!(parsed.len(), 1);
 
         // Ordinary tool exceeding 16 KiB is rejected by per-call validation.
-        let big_ordinary = serde_json::to_string(&json!([["read", {"path": "x".repeat(ARG_BYTES)}]])).unwrap();
+        let big_ordinary =
+            serde_json::to_string(&json!([["read", {"path": "x".repeat(ARG_BYTES)}]])).unwrap();
         assert!(parse_batch(&big_ordinary).is_err());
     }
 
