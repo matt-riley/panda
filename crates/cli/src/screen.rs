@@ -1066,12 +1066,9 @@ mod tests {
         assert!(!screen.live.contains('\t'));
 
         let draft = "\ta";
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 12)).unwrap();
-        term.draw(|f| {
-            screen.draw_working(f, draft, draft.len(), None, std::time::Duration::ZERO)
-        })
-        .unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 12)).unwrap();
+        term.draw(|f| screen.draw_working(f, draft, draft.len(), None, std::time::Duration::ZERO))
+            .unwrap();
         let buf = term.backend().buffer();
         let lines = buf
             .content
