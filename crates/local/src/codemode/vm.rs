@@ -158,8 +158,9 @@ fn evaluate(code: &str, catalog: &RawValue) -> Result<ScriptOutput> {
     runtime.set_memory_limit(64 * 1024 * 1024);
     runtime.set_max_stack_size(256 * 1024);
     let context = JsContext::full(&runtime)?;
-    // None latches an overflow, even if the script catches the text() error.
-    let output = Rc::new(RefCell::new(Some(OutputBuffer::default())));
+    // Err latches the first output limit error, even if the script catches the text() error.
+    let output: Rc<RefCell<Result<OutputBuffer, String>>> =
+        Rc::new(RefCell::new(Ok(OutputBuffer::default())));
     let buffer = output.clone();
     context.with(|ctx| -> Result<ScriptOutput> {
         ctx.globals()
@@ -218,12 +219,14 @@ fn evaluate(code: &str, catalog: &RawValue) -> Result<ScriptOutput> {
                 ctx.clone(),
                 move |ctx: Ctx<'_>, value: String, console: bool| {
                     let mut slot = buffer.borrow_mut();
-                    let Some(out) = slot.as_mut() else {
-                        return Err(Exception::throw_message(&ctx, OUTPUT_LIMIT_ERROR));
+                    let out = match slot.as_mut() {
+                        Ok(out) => out,
+                        Err(msg) => return Err(Exception::throw_message(&ctx, msg)),
                     };
-                    if out.append(value, console).is_err() {
-                        *slot = None;
-                        return Err(Exception::throw_message(&ctx, OUTPUT_LIMIT_ERROR));
+                    if let Err(err) = out.append(value, console) {
+                        let msg = err.to_string();
+                        *slot = Err(msg.clone());
+                        return Err(Exception::throw_message(&ctx, &msg));
                     }
                     Ok(())
                 },
@@ -239,7 +242,7 @@ fn evaluate(code: &str, catalog: &RawValue) -> Result<ScriptOutput> {
                         "Codemode image budget exceeded"
                     );
                     let mut slot = image_buffer.borrow_mut();
-                    let buffer = slot.as_mut().context(OUTPUT_LIMIT_ERROR)?;
+                    let buffer = slot.as_mut().map_err(|msg| anyhow::anyhow!("{msg}"))?;
                     ensure!(buffer.items.len() < 4096, "too many output items");
                     exchange(WorkerMessage::Image { url })?;
                     buffer.items.push(panda_core::OutputItem::Image {
@@ -266,8 +269,8 @@ fn evaluate(code: &str, catalog: &RawValue) -> Result<ScriptOutput> {
                 // catch/finally blocks and queued jobs cannot run tools after exit().
                 let sent = finish(
                     exit_output
-                        .take()
-                        .context(OUTPUT_LIMIT_ERROR)
+                        .replace(Err(OUTPUT_LIMIT_ERROR.into()))
+                        .map_err(anyhow::Error::msg)
                         .map(|buffer| buffer.finish(None)),
                 );
                 std::process::exit(if sent.is_ok() { 0 } else { 1 });
@@ -277,7 +280,9 @@ fn evaluate(code: &str, catalog: &RawValue) -> Result<ScriptOutput> {
         let result = run_script(&ctx, code);
         // Freeze output before formatting an exception, which may run JS getters.
         running.set(false);
-        let buffer = output.take().context(OUTPUT_LIMIT_ERROR)?;
+        let buffer = output
+            .replace(Err(OUTPUT_LIMIT_ERROR.into()))
+            .map_err(anyhow::Error::msg)?;
         let error = result
             .catch(&ctx)
             .err()
@@ -324,6 +329,56 @@ mod tests {
             let error = output.error.unwrap();
             assert!(error.contains(diagnostic), "{error}");
         }
+    }
+
+    #[test]
+    fn too_many_output_items_error_is_preserved() {
+        let catalog = RawValue::from_string("[]".into()).unwrap();
+        // Exceeding 4096 text() items should report "too many output items", not the 1 MiB error,
+        // both when uncaught and when caught by the script.
+        for code in [
+            "for (let i = 0; i < 4097; i++) text('a');",
+            "let caught = ''; try { for (let i = 0; i < 4097; i++) text('a'); } catch (e) { caught = e.message; } if (!caught.includes('too many output items')) throw Error('wrong caught: ' + caught);",
+        ] {
+            let err = evaluate(code, &catalog).err().unwrap();
+            assert_eq!(err.to_string(), "too many output items");
+        }
+
+        // Byte-limit overflow still reports OUTPUT_LIMIT_ERROR.
+        let err = evaluate("text('x'.repeat(1024 * 1024 + 1));", &catalog)
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), OUTPUT_LIMIT_ERROR);
+    }
+
+    #[test]
+    fn request_frame_accommodates_large_mcp_tool_catalog() {
+        let entries: Vec<ToolEntry> = (0..1024)
+            .map(|i| ToolEntry {
+                name: format!("mcp_srv_tool_{i}"),
+                description: format!("Tool {i}: {}", "d".repeat(1024)),
+                namespace: "mcp.srv".into(),
+                output: "json",
+            })
+            .collect();
+        let script = format!(
+            "return ALL_TOOLS.length; // {}",
+            "s".repeat(SCRIPT_BYTES - 40)
+        );
+        assert!(script.len() <= SCRIPT_BYTES);
+
+        let mut wire = Vec::new();
+        send(&mut wire, &(&script, &entries)).unwrap();
+        assert!(
+            wire.len() > 6 * SCRIPT_BYTES + 16 * 1024,
+            "expected large catalog to exceed old REQUEST_FRAME"
+        );
+        let (decoded_script, decoded_catalog): (String, Box<RawValue>) =
+            receive(&mut wire.as_slice(), REQUEST_FRAME).unwrap();
+        assert_eq!(decoded_script, script);
+        let output = evaluate(&decoded_script, &decoded_catalog).unwrap();
+        assert_eq!(output.error, None);
+        assert_eq!(output.text, "1024");
     }
 
     #[test]
