@@ -64,12 +64,10 @@ impl Selected {
         let mut urls = Vec::with_capacity(self.entries.len());
         let mut positions = Vec::with_capacity(self.entries.len());
         for (entry, &offset) in self.entries.into_iter().zip(offsets) {
-            let (label, _) = crate::output_log::create_artifact(
-                root,
-                "codemode",
-                entry.ext,
-                |f| f.write_all(&entry.bytes),
-            )?;
+            let (label, _) =
+                crate::output_log::create_artifact(root, "codemode", entry.ext, |f| {
+                    f.write_all(&entry.bytes)
+                })?;
             urls.push(entry.url);
             positions.push(ImagePosition {
                 offset: preview.offset(offset),
@@ -123,6 +121,9 @@ mod tests {
         assert_eq!(positions.len(), 1);
         assert_eq!(positions[0].offset, 5);
         assert!(positions[0].label.ends_with(".gif"));
-        assert_eq!(std::fs::read(dir.path().join(&positions[0].label)).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(dir.path().join(&positions[0].label)).unwrap(),
+            bytes
+        );
     }
 }
