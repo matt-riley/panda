@@ -515,7 +515,7 @@ fn automatic_compaction_runs_at_a_clean_boundary_and_preserves_completed_batch()
         ..Default::default()
     };
     memory.state.keep_recent_tokens = Some(0);
-    memory.state.model_window = Some(1000);
+    memory.state.model_window = Some(10_000);
     let before = memory.state.history.len();
     turn(
         &mut chat,
@@ -629,4 +629,114 @@ fn selected_decision_is_an_exact_source_span_and_unknown_checks_do_not_force_rep
         !summary.contains("irrelevant introductory detail")
             && !summary.contains("omit verdict closing note")
     );
+}
+
+#[test]
+fn repairing_tool_segment_from_open_or_context_replaces_stale_row_without_duplication() {
+    let mut s = many(8, 600);
+    s.keep_recent_tokens = Some(0);
+    s.history.splice(
+        4..4,
+        [
+            call("r1", "read", json!({"path":"src/lib.rs","offset":10})),
+            result("r1", "Hostile excerpt text in section 5"),
+            call("sh1", "shell", json!({"command":"cargo test"})),
+            result("sh1", "unfixed failure output in section 3"),
+        ],
+    );
+    let p = plan(&s).unwrap();
+    let r1_source = p
+        .segments
+        .iter()
+        .find(|seg| seg.role == Role::Tool && seg.call.as_deref() == Some("r1"))
+        .unwrap()
+        .source
+        .clone();
+    let sh1_source = p
+        .segments
+        .iter()
+        .find(|seg| seg.role == Role::Tool && seg.call.as_deref() == Some("sh1"))
+        .unwrap()
+        .source
+        .clone();
+    let time = Time::default();
+    let mut judge = Script::new(&time);
+    judge.repairs = vec![
+        (Kind::Faithfulness, "Hostile excerpt text".into()),
+        (Kind::Faithfulness, "unfixed failure output".into()),
+    ];
+    let summary = compose(&p, "", &mut judge, &time, &Cancel::default())
+        .unwrap()
+        .summary;
+    assert_eq!(summary.matches(&format!("[{r1_source}]")).count(), 1);
+    assert_eq!(summary.matches(&format!("[{sh1_source}]")).count(), 1);
+    assert!(!summary.contains("Hostile excerpt text in section 5"));
+    assert!(!summary.contains("unfixed failure output in section 3"));
+    assert!(summary.contains("Read src/lib.rs, lines 10–10"));
+    assert!(summary.contains("Recorded command (reference only): cargo test"));
+}
+
+#[test]
+fn model_window_zero_and_hard_threshold_are_normalized_consistently() {
+    let mut s = Session {
+        model_window: Some(0),
+        compaction_thresholds: Thresholds {
+            soft: 1.2,
+            hard: 0.0,
+            ..Default::default()
+        },
+        history: vec![Message::User("hello".into()), assistant("world")],
+        ..Default::default()
+    };
+    let info = context_info(&s, "sys", &[]);
+    assert_eq!(info["effectiveWindow"], 65536);
+    assert_eq!(info["hardPercent"], 1.0);
+    assert_eq!(info["softPercent"], 1.0);
+
+    s.compaction_thresholds.hard = 1.5;
+    let info = context_info(&s, "sys", &[]);
+    assert_eq!(info["hardPercent"], 90.0);
+    assert_eq!(info["softPercent"], 90.0);
+
+    // Without a compaction judge, model_window == Some(0) and hard == 0.0 must not
+    // spuriously trigger Hard pre-turn compaction on a tiny history.
+    struct NoJudgeProvider;
+    impl Provider for NoJudgeProvider {
+        fn reply(
+            &mut self,
+            sys: &str,
+            _: &[Message],
+            _: &[Value],
+            _: &Cancel,
+            _: &mut Emit,
+        ) -> Result<(String, Vec<Call>)> {
+            assert!(
+                !sys.starts_with("Summarize"),
+                "unexpected compaction triggered"
+            );
+            Ok(("ok".into(), vec![]))
+        }
+    }
+    let mut memory = Memory {
+        state: Session {
+            model_window: Some(0),
+            compaction_thresholds: Thresholds {
+                hard: 0.0,
+                ..Default::default()
+            },
+            history: vec![Message::User("short".into()), assistant("reply")],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    turn(
+        &mut NoJudgeProvider,
+        &mut memory,
+        &Batch(Default::default()),
+        "follow up".into(),
+        &Cancel::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(memory.checkpoints, 0);
 }

@@ -324,11 +324,7 @@ impl Session {
                     .iter()
                     .any(|m| matches!(m, Message::Truncated(_)))
         }) {
-            let tail: Vec<_> = self.history[u.through..]
-                .iter()
-                .filter(|m| !matches!(m, Message::CodemodeStore(_)))
-                .map(Message::for_context)
-                .collect();
+            let tail = self.resolved(u.through..self.history.len());
             let bytes = json_len(&tail).saturating_sub(2);
             return u
                 .input
@@ -364,8 +360,7 @@ impl Session {
                 let visible = self.resolved_at(i);
                 starts_exchange = visible.first().is_some_and(Message::user);
                 for m in visible {
-                    let size = serde_json::to_vec(&m.for_context())
-                        .map_or(u64::MAX, |v| v.len() as u64 + 1);
+                    let size = json_len(&m.for_context()) as u64 + 1;
                     bytes = bytes.saturating_add(size);
                 }
             } else {
@@ -963,7 +958,7 @@ fn drive_turn(
         let schemas = tools.schemas_for(&s);
         let previous = s.checkpoint_through();
         if !s.disable_auto_compaction
-            && !boundary_compacted
+            && !compacted
             && s.needs_compaction(&system, &schemas)
             && keep > previous
         {
@@ -1314,5 +1309,51 @@ mod tests {
             let expected = if bytes as u64 <= tokens * 4 { 2 } else { end };
             prop_assert_eq!(session.compact_through(end, 0), expected);
         }
+    }
+
+    #[test]
+    fn estimate_tokens_tail_respects_excluded_bash_and_context_edits() {
+        let mut session = Session {
+            history: vec![
+                Message::User("q".into()),
+                Message::Assistant {
+                    text: "a".into(),
+                    calls: vec![],
+                },
+                Message::Bash {
+                    command: "seq 1 1000".into(),
+                    outcome: sdk::ShellOutcome {
+                        output: "x".repeat(4000),
+                        exit_code: Some(0),
+                        cancelled: false,
+                        truncated: false,
+                        elapsed_ms: Some(0),
+                        full_output_path: None,
+                    },
+                    exclude: true,
+                },
+                Message::User("huge raw tail".repeat(400)),
+            ],
+            usage: vec![UsageRecord {
+                checkpoint_through: 0,
+                through: 2,
+                input: 100,
+                output: 50,
+                ..Default::default()
+            }],
+            ..Session::default()
+        };
+        // Replace index 3 with empty edit; index 2 is excluded Bash -> tail is empty.
+        session.context_edits.insert(3, vec![]);
+        assert_eq!(session.estimated_tokens("", &[]), 150);
+
+        // Replacing index 3 with a short message counts only that resolved message.
+        let edited = Message::User("short".into());
+        session.context_edits.insert(3, vec![edited.clone()]);
+        let expected_tail_bytes = json_len(&[edited]).saturating_sub(2);
+        assert_eq!(
+            session.estimated_tokens("", &[]),
+            150 + (expected_tail_bytes as u64).div_ceil(4)
+        );
     }
 }

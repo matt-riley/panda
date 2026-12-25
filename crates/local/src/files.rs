@@ -60,33 +60,109 @@ pub fn run(root: &Path, name: &str, args: &Value) -> Result<String> {
     mutate(root, name, args).map(|output| output.text)
 }
 pub fn mutate(root: &Path, name: &str, args: &Value) -> Result<ToolOutput> {
-    let path = root.join(relative_path(args)?);
+    use rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let rel = relative_path(args)?;
+    let components: Vec<_> = Path::new(rel)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            Component::CurDir => None,
+            _ => None,
+        })
+        .collect();
+    ensure!(!components.is_empty(), "expected relative file path");
+    let (&file_name, parents) = components
+        .split_last()
+        .context("expected relative file path")?;
+
     match name {
         "write" | "edit" => {
-            let parent = path
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
             let write_text = if name == "write" {
-                let text = field(args, "text")?;
-                fs::create_dir_all(parent)?;
-                Some(text)
+                Some(field(args, "text")?)
             } else {
                 None
             };
+            let root = root.canonicalize()?;
+            let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut dir_fd: rustix::fd::OwnedFd = fs::File::open(&root)?.into();
+            for &part in parents {
+                if write_text.is_some() {
+                    match mkdirat(
+                        &dir_fd,
+                        part,
+                        Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
+                    ) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                dir_fd = openat(&dir_fd, part, dir_flags, Mode::empty())?;
+            }
             // A rename changes the file inode. Lock the stable parent while Panda
             // reads, validates and persists so concurrent workers cannot lose edits.
-            let directory = fs::File::open(parent)?;
+            let directory = fs::File::from(dir_fd);
             directory.lock()?;
+
+            let existing_mode = match statat(&directory, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => {
+                    ensure!(
+                        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+                        "expected regular file"
+                    );
+                    Some(stat.st_mode)
+                }
+                Err(rustix::io::Errno::NOENT) => None,
+                Err(err) => return Err(err.into()),
+            };
+
             let (text, report) = match write_text {
                 Some(text) => (text.into(), String::from("saved").into()),
-                None => edit::apply(&read(&path)?, args)?,
+                None => {
+                    let fd = openat(
+                        &directory,
+                        file_name,
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                        Mode::empty(),
+                    )?;
+                    let current = read_file(fs::File::from(fd))?;
+                    edit::apply(&current, args)?
+                }
             };
-            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-            if let Ok(meta) = path.metadata() {
-                temp.as_file().set_permissions(meta.permissions())?
+
+            let temp_flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let (temp_name, mut temp_file) = loop {
+                let candidate = format!(".panda-tmp-{:016x}", fastrand::u64(..));
+                match openat(
+                    &directory,
+                    candidate.as_str(),
+                    temp_flags,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Ok(fd) => break (candidate, fs::File::from(fd)),
+                    Err(rustix::io::Errno::EXIST) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            let persist = (|| -> Result<()> {
+                if let Some(mode) = existing_mode {
+                    temp_file.set_permissions(fs::Permissions::from_mode(
+                        (u64::from(mode) & 0o7777) as u32,
+                    ))?;
+                }
+                temp_file.write_all(text.as_bytes())?;
+                drop(temp_file);
+                renameat(&directory, temp_name.as_str(), &directory, file_name)?;
+                Ok(())
+            })();
+            if let Err(err) = persist {
+                let _ = unlinkat(&directory, temp_name.as_str(), AtFlags::empty());
+                return Err(err);
             }
-            temp.write_all(text.as_bytes())?;
-            temp.persist(path)?;
             Ok(report)
         }
         _ => bail!("unknown file tool"),
@@ -95,9 +171,10 @@ pub fn mutate(root: &Path, name: &str, args: &Value) -> Result<ToolOutput> {
 fn relative_path(args: &Value) -> Result<&str> {
     let path = field(args, "path")?;
     ensure!(
-        Path::new(path)
-            .components()
-            .all(|p| matches!(p, Component::Normal(_) | Component::CurDir)),
+        !path.is_empty()
+            && Path::new(path)
+                .components()
+                .all(|p| matches!(p, Component::Normal(_) | Component::CurDir)),
         "expected relative workspace path"
     );
     Ok(path)
@@ -149,7 +226,11 @@ pub fn read_output(root: &Path, args: &Value) -> Result<ToolOutput> {
 }
 
 pub(super) fn read(path: &Path) -> Result<String> {
-    read_file(fs::File::open(path)?)
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    read_file(file)
 }
 pub(super) fn read_file(f: fs::File) -> Result<String> {
     ensure!(f.metadata()?.is_file(), "expected regular file");
@@ -242,7 +323,7 @@ fn directory_rules(dir: &Path) -> Option<Gitignore> {
 fn workspace_entries<'a>(
     root: &'a Path,
     start: &'a Path,
-) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+) -> impl Iterator<Item = std::result::Result<walkdir::DirEntry, walkdir::Error>> {
     let mut rules: Vec<Option<Gitignore>> = Vec::new();
     WalkDir::new(root)
         .sort_by_file_name()
@@ -456,4 +537,148 @@ fn page(root: &Path, name: &str, args: &Value, offset: u64) -> Result<String> {
         }
     }
     Ok(serde_json::to_string(&page)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn mutate_rejects_empty_and_dot_paths() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+
+        for bad in ["", ".", "./.", "././"] {
+            assert!(
+                mutate(&root, "write", &json!({"path": bad, "text": "x"})).is_err(),
+                "write should reject {bad:?}"
+            );
+            assert!(
+                mutate(&root, "edit", &json!({"path": bad, "old": "a", "new": "b"})).is_err(),
+                "edit should reject {bad:?}"
+            );
+        }
+        assert_eq!(fs::read_dir(outer.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn mutate_blocks_symlink_directory_escape_and_symlink_target_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "original").unwrap();
+
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.path().join("escape_file")).unwrap();
+
+        assert!(
+            mutate(
+                root.path(),
+                "write",
+                &json!({"path": "escape_dir/pwned.txt", "text": "bad"})
+            )
+            .is_err()
+        );
+        assert!(
+            mutate(
+                root.path(),
+                "write",
+                &json!({"path": "escape_dir/sub/pwned.txt", "text": "bad"})
+            )
+            .is_err()
+        );
+        assert!(
+            mutate(
+                root.path(),
+                "edit",
+                &json!({"path": "escape_dir/secret.txt", "old": "original", "new": "bad"})
+            )
+            .is_err()
+        );
+        assert!(
+            mutate(
+                root.path(),
+                "write",
+                &json!({"path": "escape_file", "text": "bad"})
+            )
+            .is_err()
+        );
+        assert!(
+            mutate(
+                root.path(),
+                "edit",
+                &json!({"path": "escape_file", "old": "original", "new": "bad"})
+            )
+            .is_err()
+        );
+
+        assert!(!outside.path().join("pwned.txt").exists());
+        assert!(!outside.path().join("sub").exists());
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "original");
+        assert!(
+            fs::symlink_metadata(root.path().join("escape_file"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn mutate_and_read_reject_fifo_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("pipe");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        assert!(read(&fifo).is_err());
+        assert!(
+            mutate(
+                root.path(),
+                "edit",
+                &json!({"path": "pipe", "old": "a", "new": "b"})
+            )
+            .is_err()
+        );
+        assert!(
+            mutate(
+                root.path(),
+                "write",
+                &json!({"path": "pipe", "text": "hello"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn write_creates_nested_dirs_and_preserves_existing_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        mutate(
+            root.path(),
+            "write",
+            &json!({"path": "a/b/script.sh", "text": "#!/bin/sh\necho hi\n"}),
+        )
+        .unwrap();
+        let script = root.path().join("a/b/script.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        mutate(
+            root.path(),
+            "write",
+            &json!({"path": "a/b/script.sh", "text": "#!/bin/sh\necho bye\n"}),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "#!/bin/sh\necho bye\n"
+        );
+    }
 }

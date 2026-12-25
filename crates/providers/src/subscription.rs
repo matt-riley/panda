@@ -102,34 +102,39 @@ impl Provider for Subscription {
     ) -> Result<(String, Vec<Call>)> {
         cancel.check()?;
         let client = crate::pool::subscription()?;
-        crate::pool::runtime()?.block_on(cancellable(cancel, async {
+        crate::pool::runtime()?.block_on(async {
             ensure!(
                 self.provider == auth::CODEX,
                 "unknown subscription provider"
             );
-            let cred = auth::credential(&self.state, auth::CODEX, client).await?;
-            let mut body = wire::responses_body(&self.model, system, h, tools);
-            if let Some(e) = effort {
-                body["reasoning"] = serde_json::json!({"effort":e,"summary":"auto"});
-            }
-            let response = client
-                .post("https://chatgpt.com/backend-api/codex/responses")
-                .bearer_auth(wire::string(&cred, "access")?)
-                .header("chatgpt-account-id", wire::string(&cred, "accountId")?)
-                .header("OpenAI-Beta", "responses=experimental")
-                .header("originator", "panda")
-                .header("Accept", "text/event-stream")
-                .json(&body)
-                .send()
-                .await
-                .map_err(crate::transport_error)?;
-            let mut response = crate::checked(response).await?;
-            let mut stream = wire::Responses::default();
-            while let Some(bytes) = response.chunk().await.map_err(crate::transport_error)? {
-                cancel.mark_response_started();
-                stream.push(&bytes, emit)?
-            }
-            stream.finish()
-        }))
+            // Do not cancel an in-flight OAuth refresh/commit or a rotated
+            // refresh token could be lost when the SQLite transaction rolls back.
+            let cred = auth::credential(&self.state, auth::CODEX, client, cancel).await?;
+            cancellable(cancel, async {
+                let mut body = wire::responses_body(&self.model, system, h, tools);
+                if let Some(e) = effort {
+                    body["reasoning"] = serde_json::json!({"effort":e,"summary":"auto"});
+                }
+                let response = client
+                    .post("https://chatgpt.com/backend-api/codex/responses")
+                    .bearer_auth(wire::string(&cred, "access")?)
+                    .header("chatgpt-account-id", wire::string(&cred, "accountId")?)
+                    .header("OpenAI-Beta", "responses=experimental")
+                    .header("originator", "panda")
+                    .header("Accept", "text/event-stream")
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(crate::transport_error)?;
+                let mut response = crate::checked(response).await?;
+                let mut stream = wire::Responses::default();
+                while let Some(bytes) = response.chunk().await.map_err(crate::transport_error)? {
+                    cancel.mark_response_started();
+                    stream.push(&bytes, emit)?
+                }
+                stream.finish()
+            })
+            .await
+        })
     }
 }

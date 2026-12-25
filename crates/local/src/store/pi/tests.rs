@@ -233,3 +233,57 @@ fn unfinished_tool_calls_are_archived_without_execution() -> Result<()> {
     assert_eq!(export(&mut db)?.last().unwrap()["message"]["isError"], true);
     Ok(())
 }
+
+#[test]
+fn import_tracks_branch_preferences_and_rejects_foreign_context_edit_in_memory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lines = [
+        json!({"type":"session","version":3,"id":"branch-prefs","cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
+        json!({"type":"model_change","id":"m0","parentId":null,"provider":"anthropic","modelId":"claude-a","timestamp":"2026-01-01T00:00:01Z"}),
+        json!({"type":"thinking_level_change","id":"t0","parentId":"m0","thinkingLevel":"high","timestamp":"2026-01-01T00:00:02Z"}),
+        json!({"type":"message","id":"u0","parentId":"t0","message":{"role":"user","content":"root"},"timestamp":"2026-01-01T00:00:03Z"}),
+        // Branch A overrides model and clears thinking.
+        json!({"type":"model_change","id":"ma","parentId":"u0","provider":"openai","modelId":"gpt-a","timestamp":"2026-01-01T00:00:04Z"}),
+        json!({"type":"thinking_level_change","id":"ta","parentId":"ma","thinkingLevel":"off","timestamp":"2026-01-01T00:00:05Z"}),
+        json!({"type":"message","id":"aa","parentId":"ta","message":{"role":"assistant","provider":"openai","model":"gpt-a","content":[{"type":"text","text":"answer-a"}]},"timestamp":"2026-01-01T00:00:06Z"}),
+        // Branch B inherits m0/t0 from u0 without seeing branch A's changes.
+        json!({"type":"message","id":"ab","parentId":"u0","message":{"role":"assistant","provider":"anthropic","model":"claude-a","content":[{"type":"text","text":"answer-b"}]},"timestamp":"2026-01-01T00:00:07Z"}),
+    ];
+    let base: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    let mut db = Disk::import_pi(dir.path(), dir.path(), base.as_bytes())?;
+
+    // Active tip is branch B.
+    let state_b = db.load()?;
+    assert_eq!(
+        state_b
+            .model
+            .as_ref()
+            .map(|m| (m.provider.as_str(), m.model.as_str())),
+        Some(("anthropic", "claude-a"))
+    );
+    assert_eq!(state_b.reasoning.as_deref(), Some("high"));
+
+    // Navigate to branch A.
+    let node_a = db
+        .tree()?
+        .into_iter()
+        .find(|e| e.text == "answer-a")
+        .unwrap()
+        .id;
+    db.navigate(node_a)?;
+    let state_a = db.load()?;
+    assert_eq!(
+        state_a
+            .model
+            .as_ref()
+            .map(|m| (m.provider.as_str(), m.model.as_str())),
+        Some(("openai", "gpt-a"))
+    );
+    assert_eq!(state_a.reasoning, None);
+
+    // A context_edit on branch B targeting an entry on branch A must still be rejected.
+    let cross_edit = json!({"type":"context_edit","id":"bad-edit","parentId":"ab","targetId":"aa","replacement":{"content":"nope"},"timestamp":"2026-01-01T00:00:08Z"});
+    let bad = format!("{base}{cross_edit}\n");
+    assert!(Disk::import_pi(dir.path(), dir.path(), bad.as_bytes()).is_err());
+    Ok(())
+}

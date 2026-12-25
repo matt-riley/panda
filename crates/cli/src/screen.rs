@@ -291,6 +291,10 @@ impl Screen {
     pub fn end_reply(&mut self) {
         self.current_reply = None;
     }
+    #[cfg(test)]
+    pub(crate) fn has_open_reply(&self) -> bool {
+        self.current_reply.is_some()
+    }
     pub fn finish_reply(&mut self, text: &str) {
         if let Some(scroll) = &mut self.scrollback {
             return scroll.finish(text);
@@ -370,7 +374,8 @@ impl Screen {
             if error { Tone::Removed } else { Tone::Dim },
             &ui::result(text, false),
         );
-        self.previews.insert(start, (self.rows.len(), safe(text)));
+        self.previews
+            .insert(start, (self.rows.len(), safe(text).replace('\t', "    ")));
     }
     fn dimensions() -> (usize, usize) {
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
@@ -481,8 +486,17 @@ impl Screen {
         self.wrapped.lock().unwrap().invalidate();
         Ok(())
     }
+    pub fn clear_live(&mut self) {
+        self.live.clear();
+    }
+    fn page_size(&self, height: usize) -> usize {
+        let live = self.live.lines().take(3).count();
+        height
+            .saturating_sub(5 + self.input_rows.load(Ordering::Relaxed) + live)
+            .max(1)
+    }
     pub fn live_chunk(&mut self, chunk: &str) {
-        self.live.push_str(&safe(chunk));
+        self.live.push_str(&safe(chunk).replace('\t', "    "));
         if self.live.len() > 4096 {
             let start = self.live.ceil_char_boundary(self.live.len() - 4096);
             self.live.drain(..start);
@@ -514,7 +528,8 @@ impl Screen {
         let mut caret = (0, 0);
         for (offset, grapheme) in draft.grapheme_indices(true) {
             let newline = grapheme == "\n" || grapheme == "\r\n";
-            if !newline && width_used > 0 && width_used + grapheme.width() > prompt_width {
+            let display = if grapheme == "\t" { "    " } else { grapheme };
+            if !newline && width_used > 0 && width_used + display.width() > prompt_width {
                 draft_lines.push(Line::from("│ "));
                 width_used = 0;
             }
@@ -534,8 +549,8 @@ impl Screen {
                 draft_lines
                     .last_mut()
                     .unwrap()
-                    .push_span(ratatui::text::Span::styled(grapheme, style));
-                width_used += grapheme.width();
+                    .push_span(ratatui::text::Span::styled(display, style));
+                width_used += display.width();
             }
         }
         if cursor == draft.len() {
@@ -695,9 +710,7 @@ impl Screen {
                 }
                 let (w, h) = Self::dimensions();
                 self.reflow(w);
-                let page = h
-                    .saturating_sub(5 + self.input_rows.load(Ordering::Relaxed))
-                    .max(1);
+                let page = self.page_size(h);
                 self.offset = if action == "page-up" {
                     self.offset
                         .saturating_add(page)
@@ -1031,5 +1044,69 @@ mod tests {
         assert!(rows[2].starts_with("insert  Plan"));
         assert!(rows[2].ends_with("deepseek/flash"));
         assert!(!plain.contains('\x1b'));
+    }
+
+    #[test]
+    fn tabs_are_expanded_in_tool_previews_live_output_and_working_draft() {
+        let mut screen = Screen::open(false).unwrap();
+        screen.active = true;
+        let call = Call {
+            id: "t1".into(),
+            name: "read".into(),
+            args: serde_json::json!({"path": "a.txt"}),
+        };
+        screen.tool_result(Some(&call), "col1\tcol2", false);
+        screen.select_tool("t1").unwrap();
+        screen.reflow(20);
+        {
+            let cache = screen.wrapped.lock().unwrap();
+            let rendered: Vec<_> = cache
+                .rows
+                .iter()
+                .map(|r| match r {
+                    DisplayRow::Plain(_, s) => s.clone(),
+                    DisplayRow::Markdown(l) => l.to_string(),
+                })
+                .collect();
+            assert!(rendered.iter().any(|s| s.contains("col1    col2")));
+            assert!(rendered.iter().all(|s| !s.contains('\t')));
+        }
+
+        screen.live_chunk("live\tchunk");
+        assert!(screen.live.contains("live    chunk"));
+        assert!(!screen.live.contains('\t'));
+
+        let draft = "\ta";
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 12)).unwrap();
+        term.draw(|f| screen.draw_working(f, draft, draft.len(), None, std::time::Duration::ZERO))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let lines = buf
+            .content
+            .chunks(30)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(lines.iter().any(|l| l.contains("live    chunk")));
+        assert!(lines.iter().any(|l| l.contains("❯     a")));
+        assert!(lines.iter().all(|l| !l.contains('\t')));
+        // Cursor should be after "❯ " (2) + "    " (4) + "a" (1) = column 7.
+        assert_eq!(term.get_cursor_position().unwrap().x, 7);
+        screen.active = false;
+    }
+
+    #[test]
+    fn clear_live_removes_pinned_output_and_page_size_accounts_for_live_rows() {
+        let mut screen = Screen::open(false).unwrap();
+        assert_eq!(screen.page_size(24), 18);
+
+        screen.live_chunk("line 1\nline 2\nline 3\nline 4");
+        // Live area is capped at 3 lines.
+        assert_eq!(screen.page_size(24), 15);
+        assert_eq!(screen.page_size(6), 1);
+        assert!(screen.body().contains("line 4"));
+
+        screen.clear_live();
+        assert_eq!(screen.page_size(24), 18);
+        assert!(!screen.body().contains("line 4"));
     }
 }

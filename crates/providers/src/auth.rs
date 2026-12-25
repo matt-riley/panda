@@ -1,6 +1,7 @@
 use crate::wire::string;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use panda_core::Cancel;
 use reqwest::{Client, RequestBuilder, Url};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ pub(crate) fn now() -> Result<u64> {
 }
 fn database(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("subscriptions.sqlite3"))?;
+    db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS credentials(id TEXT PRIMARY KEY,value TEXT NOT NULL)",
     )?;
@@ -25,12 +27,29 @@ fn save(db: &Connection, id: &str, value: &Value) -> Result<()> {
     )?;
     Ok(())
 }
-pub(crate) async fn credential(state: &Path, id: &str, client: &Client) -> Result<Value> {
-    let mut db = database(state)?;
+pub(crate) async fn credential(
+    state: &Path,
+    id: &str,
+    client: &Client,
+    cancel: &Cancel,
+) -> Result<Value> {
+    credential_with_issuer(state, id, client, "https://auth.openai.com", cancel).await
+}
+async fn credential_with_issuer(
+    state: &Path,
+    id: &str,
+    client: &Client,
+    issuer: &str,
+    cancel: &Cancel,
+) -> Result<Value> {
+    cancel.check()?;
+    let state_dir = state.to_path_buf();
+    let mut db = tokio::task::spawn_blocking(move || database(&state_dir)).await??;
     // Serialize refreshes across Panda sessions so a rotated token cannot be lost.
     db.busy_timeout(Duration::ZERO)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     let tx = loop {
+        cancel.check()?;
         match db.transaction_with_behavior(TransactionBehavior::Immediate) {
             Ok(tx) => break tx,
             Err(e)
@@ -50,9 +69,10 @@ pub(crate) async fn credential(state: &Path, id: &str, client: &Client) -> Resul
         .with_context(|| format!("Sign in with :login {id}"))?;
     let mut v: Value = serde_json::from_str(&raw)?;
     if v["expires"].as_u64().unwrap_or(0) <= now()? + 30_000 {
+        cancel.check()?;
         let refresh = string(&v, "refresh")?;
         v = {
-            let next = json_response(client.post("https://auth.openai.com/oauth/token").form(&[
+            let next = json_response(client.post(format!("{issuer}/oauth/token")).form(&[
                 ("client_id", OPENAI_CLIENT),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh),
@@ -353,8 +373,98 @@ mod device_tests {
             .unwrap();
             assert_eq!(token["accountId"], "account");
             store_login(state.path(), id, &token).unwrap();
-            assert_eq!(credential(state.path(), id, &client).await.unwrap(), token);
+            assert_eq!(
+                credential(state.path(), id, &client, &Cancel::default())
+                    .await
+                    .unwrap(),
+                token
+            );
         });
         server.join().unwrap();
+    }
+
+    #[test]
+    fn mid_refresh_cancel_still_commits_rotated_refresh_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let jwt = format!(
+            "fake.{}.test",
+            URL_SAFE_NO_PAD
+                .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"account"}}"#)
+        );
+        let cancel = Cancel::default();
+        let cancel_on_request = cancel.clone();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&sock);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            assert!(request.lines().next().unwrap().contains("/oauth/token"));
+            // Cancel while the refresh POST is in flight.
+            cancel_on_request.stop();
+            thread::sleep(Duration::from_millis(80));
+            let body = json!({
+                "access_token": jwt,
+                "refresh_token": "rotated-refresh",
+                "expires_in": 3600
+            })
+            .to_string();
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let state = tempfile::tempdir().unwrap();
+        store_login(
+            state.path(),
+            CODEX,
+            &json!({
+                "type": "oauth",
+                "access": "expired-access",
+                "refresh": "old-refresh",
+                "expires": 0,
+                "accountId": "account"
+            }),
+        )
+        .unwrap();
+        let client = Client::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let refreshed = credential_with_issuer(state.path(), CODEX, &client, &issuer, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(refreshed["refresh"], "rotated-refresh");
+            assert!(cancel.check().is_err());
+            // Subsequent read with a fresh Cancel sees the committed rotated token without another refresh.
+            let stored =
+                credential_with_issuer(state.path(), CODEX, &client, &issuer, &Cancel::default())
+                    .await
+                    .unwrap();
+            assert_eq!(stored["refresh"], "rotated-refresh");
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn database_sets_busy_timeout_before_schema_init() {
+        let state = tempfile::tempdir().unwrap();
+        let db = database(state.path()).unwrap();
+        let timeout_ms: i64 = db
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5000);
     }
 }

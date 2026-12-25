@@ -6,7 +6,7 @@ mod workspaces;
 use anyhow::{Context, Result, ensure};
 use panda_core::{Session, Store};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 pub use tree::{EntryKind, TreeEntry};
 pub use workspaces::SessionLocation;
 pub struct SessionPreview {
@@ -26,6 +26,7 @@ pub struct Disk {
 
 fn open_database(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 3 {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have migrated the store while we waited for the lock.
@@ -137,8 +138,8 @@ impl Disk {
         s.parent = Some(self.id);
         s.revision = 0;
         if let Some(bytes) = inherited {
-            return Self::open_initialized(dir, repo, None, &s, |tx, id| {
-                transcript::seed_fork(tx, id, &s, &bytes)
+            return Self::open_initialized(dir, repo, None, &Session::default(), move |tx, id| {
+                transcript::seed_fork(tx, id, s, &bytes)
             });
         }
         Self::open_seed(dir, repo, None, &s)
@@ -423,6 +424,35 @@ mod tests {
         let mut b = Disk::open(dir.path(), dir.path(), Some(id)).unwrap();
         assert!(b.load().unwrap().active);
         assert!(b.save(&mut stale).is_err());
+    }
+
+    #[test]
+    fn open_database_sets_busy_timeout_and_waits_for_concurrent_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sessions.sqlite3");
+        let conn = open_database(&file).unwrap();
+        let timeout_ms: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 5_000);
+        drop(conn);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer_file = file.clone();
+        let holder = std::thread::spawn(move || {
+            let mut db = Connection::open(&writer_file).unwrap();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let disk = Disk::open(dir.path(), dir.path(), None).unwrap();
+        assert_eq!(disk.id(), 1);
+        holder.join().unwrap();
     }
 }
 

@@ -171,3 +171,65 @@ fn unavailable_key_and_cancelled_judge_issue_no_requests_and_stalled_response_ca
     assert!(start.elapsed() < Duration::from_secs(2));
     worker.join().unwrap();
 }
+
+#[test]
+fn consecutive_jev_requests_reuse_one_pooled_connection() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                let response = json!({
+                    "answers": {"needed": {"type": "noul", "noul": 0.9}},
+                    "usage": {"input_tokens": 5, "output_tokens": 1}
+                })
+                .to_string();
+                let mut pending = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    pending.extend_from_slice(&buf[..n]);
+                    let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&pending[..end]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse().unwrap());
+                    if pending.len() < end + 4 + length {
+                        continue;
+                    }
+                    pending.drain(..end + 4 + length);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let mut judge = Jev::new(&endpoint, "fixture secret", "fixture", vec![]).unwrap();
+    let timeout = Duration::from_secs(2);
+    let cancel = Cancel::default();
+    judge
+        .ask(request(Kind::Moment, false, "first"), timeout, &cancel)
+        .unwrap();
+    judge
+        .ask(request(Kind::Moment, false, "second"), timeout, &cancel)
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
