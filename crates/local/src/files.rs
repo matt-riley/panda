@@ -150,8 +150,9 @@ pub fn mutate(root: &Path, name: &str, args: &Value) -> Result<ToolOutput> {
             };
             let persist = (|| -> Result<()> {
                 if let Some(mode) = existing_mode {
-                    temp_file
-                        .set_permissions(fs::Permissions::from_mode(u32::from(mode) & 0o7777))?;
+                    temp_file.set_permissions(fs::Permissions::from_mode(
+                        (u64::from(mode) & 0o7777) as u32,
+                    ))?;
                 }
                 temp_file.write_all(text.as_bytes())?;
                 drop(temp_file);
