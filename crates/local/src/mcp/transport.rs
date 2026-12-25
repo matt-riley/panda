@@ -371,7 +371,10 @@ mod tests {
         .unwrap();
         let mut conn = Connection::open(&spec, dir.path(), None, None).unwrap();
         let result = conn
-            .exchange(json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}), Some(7))
+            .exchange(
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}),
+                Some(7),
+            )
             .await
             .unwrap();
         assert_eq!(result, json!({"answer": 42}));
