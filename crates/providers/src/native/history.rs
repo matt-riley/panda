@@ -346,7 +346,11 @@ mod tests {
         }
         let non_g3 = gemini_api("models/gemini-2.5-pro");
         let req = body(&non_g3, "sys", &history, &[], Some("medium")).unwrap();
-        assert!(req["contents"][0]["parts"][0].get("thoughtSignature").is_none());
+        assert!(
+            req["contents"][0]["parts"][0]
+                .get("thoughtSignature")
+                .is_none()
+        );
         assert_eq!(
             req["generationConfig"]["thinkingConfig"],
             json!({"thinkingBudget":4096,"includeThoughts":true})
