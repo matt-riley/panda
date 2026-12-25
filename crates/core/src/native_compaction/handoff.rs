@@ -567,7 +567,11 @@ mod tests {
                 render(&reference),
                 "mismatch at budget={budget}"
             );
-            assert_eq!(fast.len(), reference.len(), "len mismatch at budget={budget}");
+            assert_eq!(
+                fast.len(),
+                reference.len(),
+                "len mismatch at budget={budget}"
+            );
         }
     }
 
