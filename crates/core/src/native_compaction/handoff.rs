@@ -395,10 +395,14 @@ pub(super) fn compose_guided(
             6
         } else {
             rows.iter()
-                .find(|r| r.source == s.source && r.section == 4)
-                .map_or(5, |_| 4)
+                .find(|r| r.source == s.source && matches!(r.section, 3 | 4))
+                .map_or(5, |r| r.section)
         };
-        rows.retain(|r| r.source != s.source || r.section != section);
+        if s.role == Role::User {
+            rows.retain(|r| r.source != s.source || r.section != section);
+        } else {
+            rows.retain(|r| r.source != s.source);
+        }
         rows.push(Entry::new(
             section,
             s,
