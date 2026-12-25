@@ -204,7 +204,13 @@ pub(crate) fn before_turn(
             &SystemClock,
             cancel,
         )
-    } else if used as f64 >= thresholds.hard * s.model_window.unwrap_or(65536).min(300000) as f64 {
+    } else if used as f64
+        >= thresholds.hard.clamp(0.01, 0.90)
+            * s.model_window
+                .filter(|w| *w > 0)
+                .unwrap_or(65536)
+                .min(300_000) as f64
+    {
         Pressure::Hard
     } else {
         Pressure::Below
