@@ -396,9 +396,10 @@ mod tests {
 
         let big_payload = "x".repeat(2 * 1024 * 1024);
         let req = json!({"jsonrpc":"2.0","id":1,"method":"test","params":{"data":big_payload}});
-        let timed_out = tokio::time::timeout(Duration::from_millis(50), conn.exchange(req, Some(1)))
-            .await
-            .is_err();
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(50), conn.exchange(req, Some(1)))
+                .await
+                .is_err();
         assert!(timed_out, "expected large write to stall and time out");
         assert!(conn.is_poisoned());
 
