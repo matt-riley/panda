@@ -71,7 +71,7 @@ type Row = (Tone, String);
 #[derive(Clone)]
 enum DisplayRow {
     Plain(Tone, String),
-    Markdown(ratatui::text::Line<'static>),
+    Markdown(Arc<[ratatui::text::Line<'static>]>, usize),
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -304,7 +304,16 @@ impl Screen {
             return;
         }
         if !text.is_empty() || self.current_reply.is_some() {
-            self.reply().finish(text);
+            let is_new = self.current_reply.is_none();
+            let index = *self.current_reply.get_or_insert_with(|| {
+                let i = self.rows.len();
+                self.rows.push((Tone::Text, String::new()));
+                i
+            });
+            let changed = self.replies.entry(index).or_default().finish(text);
+            if is_new || changed {
+                self.wrapped.get_mut().unwrap().touch(index);
+            }
         }
         self.end_reply();
     }
@@ -418,9 +427,12 @@ impl Screen {
                 continue;
             }
             if let Some(reply) = self.replies.get(&i) {
-                cache
-                    .rows
-                    .extend(reply.rows(width).into_iter().map(DisplayRow::Markdown));
+                let rows = reply.rows(width);
+                for idx in 0..rows.len() {
+                    cache
+                        .rows
+                        .push(DisplayRow::Markdown(Arc::clone(&rows), idx));
+                }
                 continue;
             }
             if (self.expanded || self.selected_tool == Some(i))
@@ -460,7 +472,7 @@ impl Screen {
         for row in &cache.rows[start..end] {
             out.push_str(&match row {
                 DisplayRow::Plain(tone, s) => tone.paint(s, self.color),
-                DisplayRow::Markdown(line) => crate::markdown::ansi(line, self.color),
+                DisplayRow::Markdown(lines, idx) => crate::markdown::ansi(&lines[*idx], self.color),
             });
             out.push('\n');
         }
@@ -581,7 +593,8 @@ impl Screen {
             .map(|row| {
                 let (tone, text) = match row {
                     DisplayRow::Plain(t, s) => (t, s),
-                    DisplayRow::Markdown(line) => {
+                    DisplayRow::Markdown(lines, idx) => {
+                        let line = &lines[*idx];
                         return if self.color {
                             line.clone()
                         } else {
@@ -665,7 +678,6 @@ impl Screen {
         let mut engine = editor.take().unwrap();
         if self.active {
             engine = engine.with_status_line(Box::new(self.footer.clone()));
-            self.wrapped.lock().unwrap().invalidate();
             execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
         }
         let signal = loop {
@@ -682,24 +694,9 @@ impl Screen {
                         }
                         Err(e) => self.line(Tone::Removed, &e.to_string()),
                     }
-                    self.wrapped.lock().unwrap().invalidate();
                     continue;
                 }
                 if action == "expand" || action == "thoughts" {
-                    if action == "paste-image" {
-                        match crate::attachments::clipboard() {
-                            Ok(image) => {
-                                self.clipboard = Some(image);
-                                self.line(
-                                    Tone::Dim,
-                                    "Clipboard image attached · :detach to remove",
-                                );
-                            }
-                            Err(e) => self.line(Tone::Removed, &e.to_string()),
-                        }
-                        self.wrapped.lock().unwrap().invalidate();
-                        continue;
-                    }
                     if action == "expand" {
                         self.expanded = !self.expanded;
                     } else {
@@ -845,7 +842,7 @@ mod tests {
             .iter()
             .map(|row| match row {
                 DisplayRow::Plain(tone, s) => tone.paint(s, false),
-                DisplayRow::Markdown(line) => crate::markdown::ansi(line, false),
+                DisplayRow::Markdown(lines, idx) => crate::markdown::ansi(&lines[*idx], false),
             })
             .collect()
     }
@@ -1047,6 +1044,24 @@ mod tests {
     }
 
     #[test]
+    fn finish_reply_with_unchanged_text_preserves_wrapped_cache() {
+        let mut screen = Screen::open(false).unwrap();
+        screen.active = true;
+        screen.stream("Hello **world**");
+        screen.reflow(40);
+        assert_eq!(screen.wrapped.lock().unwrap().dirty, usize::MAX);
+
+        // Finishing with the already-streamed text must not dirty the cache.
+        screen.finish_reply("Hello **world**");
+        assert_eq!(screen.wrapped.lock().unwrap().dirty, usize::MAX);
+
+        // Appending a new line only dirties the newly appended row, not row 0.
+        screen.line(Tone::Dim, "Clipboard image attached · :detach to remove");
+        assert_eq!(screen.wrapped.lock().unwrap().dirty, 1);
+        screen.active = false;
+    }
+
+    #[test]
     fn tabs_are_expanded_in_tool_previews_live_output_and_working_draft() {
         let mut screen = Screen::open(false).unwrap();
         screen.active = true;
@@ -1065,7 +1080,7 @@ mod tests {
                 .iter()
                 .map(|r| match r {
                     DisplayRow::Plain(_, s) => s.clone(),
-                    DisplayRow::Markdown(l) => l.to_string(),
+                    DisplayRow::Markdown(lines, idx) => lines[*idx].to_string(),
                 })
                 .collect();
             assert!(rendered.iter().any(|s| s.contains("col1    col2")));
