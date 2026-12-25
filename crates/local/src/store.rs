@@ -138,8 +138,8 @@ impl Disk {
         s.parent = Some(self.id);
         s.revision = 0;
         if let Some(bytes) = inherited {
-            return Self::open_initialized(dir, repo, None, &s, |tx, id| {
-                transcript::seed_fork(tx, id, &s, &bytes)
+            return Self::open_initialized(dir, repo, None, &Session::default(), move |tx, id| {
+                transcript::seed_fork(tx, id, s, &bytes)
             });
         }
         Self::open_seed(dir, repo, None, &s)
