@@ -182,7 +182,15 @@ pub fn run(
     screen: &mut Screen,
     editor: Option<&mut reedline::Reedline>,
 ) -> Result<()> {
-    run_turn(p, db, tools, (Some(input), delivery), cancel, screen, editor)
+    run_turn(
+        p,
+        db,
+        tools,
+        (Some(input), delivery),
+        cancel,
+        screen,
+        editor,
+    )
 }
 
 pub fn retry(
