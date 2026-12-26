@@ -15,7 +15,7 @@ panda-coding = { path = "../coding" }
 panda-providers = { path = "../providers" }
 ctrlc = "3"
 tempfile = "3"
-reedline = "0.53.0"
+reedline = "0.54.0"
 crossterm = "0.29"
 unicode-width = "0.2"
 unicode-segmentation = "1"
