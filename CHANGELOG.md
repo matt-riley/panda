@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.31](https://github.com/matt-riley/panda/compare/v0.1.30...v0.1.31) (2026-12-31)
+
+
+### Bug Fixes
+
+* **deps:** update weekly minor and pin updates ([#148](https://github.com/matt-riley/panda/issues/148)) ([5c8b19b](https://github.com/matt-riley/panda/commit/5c8b19b0c2068a373772b01ac9d9e73e204874ff))
+
 ## [0.1.30](https://github.com/matt-riley/panda/compare/v0.1.29...v0.1.30) (2026-12-28)
 
 
